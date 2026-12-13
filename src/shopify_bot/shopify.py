@@ -13,6 +13,8 @@ import httpx
 logger = logging.getLogger(__name__)
 
 RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+CREATE_RETRYABLE_STATUS_CODES = frozenset({429, 503})
+PRE_REQUEST_TRANSPORT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout)
 MAX_RETRY_AFTER_SECONDS = 30.0
 
 
@@ -112,7 +114,9 @@ class ShopifyClient:
         headers: dict[str, str],
         json: dict[str, Any] | None = None,
         data: dict[str, str] | None = None,
+        idempotent: bool = True,
     ) -> httpx.Response:
+        retryable_statuses = RETRYABLE_STATUS_CODES if idempotent else CREATE_RETRYABLE_STATUS_CODES
         last_exc: httpx.TransportError | None = None
         for attempt in range(self._max_retries + 1):
             try:
@@ -127,8 +131,9 @@ class ShopifyClient:
                         )
             except httpx.TransportError as exc:
                 last_exc = exc
-                if attempt >= self._max_retries:
-                    raise ShopifyError(f"Shopify network error after retries: {exc}") from exc
+                can_retry_transport = idempotent or isinstance(exc, PRE_REQUEST_TRANSPORT_ERRORS)
+                if not can_retry_transport or attempt >= self._max_retries:
+                    raise ShopifyError(f"Shopify network error: {exc}") from exc
                 delay = self._compute_backoff(attempt)
                 logger.warning(
                     "Shopify transport error on %s %s (attempt %d/%d); retrying in %.2fs",
@@ -141,7 +146,7 @@ class ShopifyClient:
                 await asyncio.sleep(delay)
                 continue
 
-            if resp.status_code in RETRYABLE_STATUS_CODES and attempt < self._max_retries:
+            if resp.status_code in retryable_statuses and attempt < self._max_retries:
                 delay = self._compute_backoff(attempt, resp)
                 logger.warning(
                     "Shopify returned %d on %s %s (attempt %d/%d); retrying in %.2fs",
@@ -217,14 +222,19 @@ class ShopifyClient:
         path: str,
         *,
         json: dict[str, Any] | None = None,
+        idempotent: bool = True,
     ) -> httpx.Response:
         url = f"{self._base_url}{path}"
         headers = await self._get_headers()
-        resp = await self._send_with_retry(method, url, headers=headers, json=json)
+        resp = await self._send_with_retry(
+            method, url, headers=headers, json=json, idempotent=idempotent
+        )
         # If an OAuth token expired early, refresh once and retry
         if resp.status_code == 401 and not self.access_token and self.client_id:
             headers = await self._get_headers(force_refresh=True)
-            resp = await self._send_with_retry(method, url, headers=headers, json=json)
+            resp = await self._send_with_retry(
+                method, url, headers=headers, json=json, idempotent=idempotent
+            )
         return resp
 
     async def get_product(self, product_id: int) -> ShopifyProduct:
@@ -251,7 +261,9 @@ class ShopifyClient:
         if images:
             product_payload["images"] = images
 
-        resp = await self._request("POST", "/products.json", json={"product": product_payload})
+        resp = await self._request(
+            "POST", "/products.json", json={"product": product_payload}, idempotent=False
+        )
         if resp.is_error:
             raise ShopifyError(f"Shopify create_product failed ({resp.status_code}): {resp.text}")
         return self._to_product(resp.json())

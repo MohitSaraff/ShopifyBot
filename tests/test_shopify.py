@@ -299,3 +299,28 @@ async def test_oauth_token_refreshed_on_401() -> None:
     assert create_route.call_count == 2
     assert create_route.calls.last.request.headers["X-Shopify-Access-Token"] == "shpat_fresh"
     assert product.id == 888
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_create_product_does_not_retry_on_read_timeout() -> None:
+    route = respx.post("https://demo-store.myshopify.com/admin/api/2024-10/products.json").mock(
+        side_effect=httpx.ReadTimeout("response timed out")
+    )
+
+    async with httpx.AsyncClient() as http_client:
+        client = ShopifyClient(
+            store_domain="demo-store.myshopify.com",
+            access_token="shpat_test_token",
+            http_client=http_client,
+            max_retries=3,
+            base_retry_delay=0.0,
+        )
+        with pytest.raises(ShopifyError, match="network error"):
+            await client.create_product(
+                title="No Duplicate",
+                body_html="<p>Test</p>",
+                variants=[{"price": "19.99"}],
+            )
+
+    assert route.call_count == 1
