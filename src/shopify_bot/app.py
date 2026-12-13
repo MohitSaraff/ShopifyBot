@@ -197,7 +197,14 @@ def create_app(
         try:
             _get_settings()
         except ValidationError as exc:
-            logger.error("Health check failed due to invalid configuration: %s", exc)
+            invalid_fields = [
+                ".".join(str(part) for part in err.get("loc", ())) or "settings"
+                for err in exc.errors(include_input=False)
+            ]
+            logger.error(
+                "Health check failed due to invalid configuration fields: %s",
+                ", ".join(invalid_fields),
+            )
             raise HTTPException(status_code=503, detail="Service misconfigured") from exc
         return {"status": "ok"}
 
