@@ -25,5 +25,7 @@ services:
         sync: false
       - key: SHOPIFY_CLIENT_SECRET
         sync: false
+      - key: SHOPIFY_ACCESS_TOKEN
+        sync: false
       - key: SHOPIFY_API_VERSION
         value: "2024-10"
