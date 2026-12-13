@@ -334,3 +334,211 @@ def test_health_returns_503_when_settings_invalid(monkeypatch) -> None:
     resp = client.get("/health")
     assert resp.status_code == 503
     assert resp.json() == {"detail": "Service misconfigured"}
+
+
+@respx.mock
+def test_multi_merchant_routes_each_sender_to_own_store() -> None:
+    respx.get("https://graph.facebook.com/v21.0/media-a").mock(
+        return_value=httpx.Response(
+            200, json={"url": "https://lookaside.fbsbx.com/img/a", "mime_type": "image/jpeg"}
+        )
+    )
+    respx.get("https://lookaside.fbsbx.com/img/a").mock(
+        return_value=httpx.Response(200, content=b"img-a")
+    )
+    respx.get("https://graph.facebook.com/v21.0/media-b").mock(
+        return_value=httpx.Response(
+            200, json={"url": "https://lookaside.fbsbx.com/img/b", "mime_type": "image/jpeg"}
+        )
+    )
+    respx.get("https://lookaside.fbsbx.com/img/b").mock(
+        return_value=httpx.Response(200, content=b"img-b")
+    )
+
+    store_a_route = respx.post(
+        "https://store-a.myshopify.com/admin/api/2024-10/products.json"
+    ).mock(
+        return_value=httpx.Response(
+            201, json={"product": {"id": 101, "title": "Item A", "handle": "item-a"}}
+        )
+    )
+    store_b_route = respx.post(
+        "https://store-b.myshopify.com/admin/api/2024-10/products.json"
+    ).mock(
+        return_value=httpx.Response(
+            201, json={"product": {"id": 202, "title": "Item B", "handle": "item-b"}}
+        )
+    )
+    reply_route = respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.reply"}]})
+    )
+
+    merchants = {
+        "+91 70017-76853": {
+            "store_domain": "https://store-a.myshopify.com/",
+            "access_token": "shpat_a",
+        },
+        "919876543210": {
+            "store_domain": "store-b.myshopify.com",
+            "access_token": "shpat_b",
+        },
+    }
+    cfg = Settings(
+        whatsapp_verify_token="verify-secret",
+        whatsapp_access_token="wa-token",
+        whatsapp_phone_number_id="100200300",
+        whatsapp_app_secret=DEFAULT_APP_SECRET,
+        whatsapp_allowed_senders="",
+        shopify_store_domain="",
+        shopify_access_token="",
+        shopify_client_id="",
+        shopify_client_secret="",
+        merchants_json=json.dumps(merchants),
+    )
+    app = create_app(settings=cfg)
+    client = TestClient(app)
+
+    payload_a = _image_webhook_payload("Item A | 100 | From store A", media_id="media-a")
+    payload_a["entry"][0]["changes"][0]["value"]["messages"][0]["from"] = "917001776853"
+    payload_a["entry"][0]["changes"][0]["value"]["messages"][0]["id"] = "wamid.a1"
+
+    payload_b = _image_webhook_payload("Item B | 200 | From store B", media_id="media-b")
+    payload_b["entry"][0]["changes"][0]["value"]["messages"][0]["from"] = "919876543210"
+    payload_b["entry"][0]["changes"][0]["value"]["messages"][0]["id"] = "wamid.b1"
+
+    assert _post_signed(client, payload_a).status_code == 200
+    assert _post_signed(client, payload_b).status_code == 200
+
+    assert store_a_route.call_count == 1
+    assert store_a_route.calls.last.request.headers["X-Shopify-Access-Token"] == "shpat_a"
+    assert store_b_route.call_count == 1
+    assert store_b_route.calls.last.request.headers["X-Shopify-Access-Token"] == "shpat_b"
+    assert reply_route.call_count == 2
+
+
+@respx.mock
+def test_duplicate_webhook_message_id_is_ignored() -> None:
+    respx.get("https://graph.facebook.com/v21.0/media-1").mock(
+        return_value=httpx.Response(
+            200, json={"url": "https://lookaside.fbsbx.com/img/1", "mime_type": "image/jpeg"}
+        )
+    )
+    respx.get("https://lookaside.fbsbx.com/img/1").mock(
+        return_value=httpx.Response(200, content=b"fake-jpeg-bytes")
+    )
+    shopify_route = respx.post(
+        "https://demo-store.myshopify.com/admin/api/2024-10/products.json"
+    ).mock(
+        return_value=httpx.Response(
+            201, json={"product": {"id": 555001, "title": "Blue Shirt", "handle": "blue-shirt"}}
+        )
+    )
+    respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.reply1"}]})
+    )
+
+    app = create_app(settings=_make_settings())
+    client = TestClient(app)
+
+    payload = _image_webhook_payload("Blue Shirt | 49.99 | Breathable linen")
+    first = _post_signed(client, payload)
+    second = _post_signed(client, payload)
+
+    assert first.status_code == 200
+    assert first.json() == {"status": "ok", "queued": 1}
+    assert second.status_code == 200
+    assert second.json() == {"status": "ok", "queued": 0, "duplicates_ignored": 1}
+    assert shopify_route.call_count == 1
+
+
+@respx.mock
+def test_concurrency_semaphore_caps_parallel_uploads() -> None:
+    import asyncio
+
+    from shopify_bot.app import process_whatsapp_message
+
+    in_flight = 0
+    max_in_flight = 0
+
+    class SlowShopify:
+        async def create_product(self, **_kwargs: Any) -> Any:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.05)
+            in_flight -= 1
+            from shopify_bot.shopify import ShopifyProduct
+
+            return ShopifyProduct(
+                id=1,
+                title="T",
+                handle="t",
+                admin_url="https://x/admin/1",
+                storefront_url="https://x/products/t",
+                raw={},
+            )
+
+    class FakeWhatsApp:
+        async def download_media(self, _media_id: str) -> Any:
+            from types import SimpleNamespace
+
+            return SimpleNamespace(content=b"jpg", mime_type="image/jpeg", filename="p.jpg")
+
+        async def send_text_message(self, **_kwargs: Any) -> dict[str, Any]:
+            return {}
+
+    async def _run() -> None:
+        sem = asyncio.Semaphore(2)
+        wa = FakeWhatsApp()
+        sh = SlowShopify()
+        msgs = [
+            {
+                "from": "15551234567",
+                "id": f"wamid.{i}",
+                "type": "image",
+                "image": {"id": f"m{i}", "caption": f"Item {i} | 10 | Desc"},
+            }
+            for i in range(6)
+        ]
+        await asyncio.gather(
+            *(process_whatsapp_message(m, wa, sh, sem) for m in msgs)  # type: ignore[arg-type]
+        )
+
+    asyncio.run(_run())
+    assert max_in_flight == 2
+
+
+def test_merchants_json_overrides_default_store_and_validates_errors() -> None:
+    import pytest
+    from pydantic import ValidationError
+
+    cfg = Settings(
+        whatsapp_verify_token="v",
+        whatsapp_access_token="t",
+        whatsapp_phone_number_id="1",
+        whatsapp_app_secret="s",
+        whatsapp_allowed_senders="15551111111,15552222222",
+        shopify_store_domain="default.myshopify.com",
+        shopify_access_token="shpat_default",
+        merchants_json=json.dumps(
+            {
+                "15552222222": {
+                    "store_domain": "override.myshopify.com",
+                    "access_token": "shpat_override",
+                }
+            }
+        ),
+    )
+    m1 = cfg.get_merchant("15551111111")
+    m2 = cfg.get_merchant("15552222222")
+    assert m1 is not None and m1.store_domain == "default.myshopify.com"
+    assert m2 is not None and m2.store_domain == "override.myshopify.com"
+
+    with pytest.raises(ValidationError):
+        Settings(
+            whatsapp_verify_token="v",
+            whatsapp_access_token="t",
+            whatsapp_phone_number_id="1",
+            whatsapp_app_secret="s",
+            merchants_json="not-valid-json",
+        )

@@ -1,13 +1,59 @@
 """Application configuration loaded from environment variables."""
 
+import json
 from functools import lru_cache
 
-from pydantic import field_validator, model_validator
+from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def normalize_phone(value: str) -> str:
+    """Strip non-digit characters from a phone number string."""
+    return "".join(ch for ch in value if ch.isdigit())
+
+
+def normalize_domain(value: str) -> str:
+    """Strip scheme and trailing slashes from a Shopify store domain."""
+    domain = value.strip()
+    for prefix in ("https://", "http://"):
+        if domain.startswith(prefix):
+            domain = domain[len(prefix) :]
+    return domain.rstrip("/")
+
+
+class MerchantConfig(BaseModel):
+    """Per-merchant Shopify store domain and credentials."""
+
+    store_domain: str
+    access_token: str = ""
+    client_id: str = ""
+    client_secret: str = ""
+    api_version: str = "2024-10"
+
+    @field_validator("store_domain")
+    @classmethod
+    def validate_store_domain(cls, value: str) -> str:
+        domain = normalize_domain(value)
+        if not domain:
+            raise ValueError("store_domain must be a non-empty Shopify domain")
+        return domain
+
+    @model_validator(mode="after")
+    def require_credentials(self) -> "MerchantConfig":
+        self.access_token = self.access_token.strip()
+        self.client_id = self.client_id.strip()
+        self.client_secret = self.client_secret.strip()
+        has_token = bool(self.access_token)
+        has_client_creds = bool(self.client_id and self.client_secret)
+        if not has_token and not has_client_creds:
+            raise ValueError(
+                "Merchant must configure either access_token or both client_id and client_secret"
+            )
+        return self
+
+
 class Settings(BaseSettings):
-    """Single-merchant configuration for WhatsApp Cloud API and Shopify Admin API."""
+    """Configuration for WhatsApp Cloud API and single- or multi-merchant Shopify stores."""
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
@@ -15,31 +61,28 @@ class Settings(BaseSettings):
     whatsapp_access_token: str
     whatsapp_phone_number_id: str
     whatsapp_app_secret: str
-    whatsapp_allowed_senders: str
+    whatsapp_allowed_senders: str = ""
     whatsapp_api_version: str = "v21.0"
 
-    shopify_store_domain: str
+    # Single-merchant defaults (optional when MERCHANTS_JSON is configured)
+    shopify_store_domain: str = ""
     shopify_access_token: str = ""
     shopify_client_id: str = ""
     shopify_client_secret: str = ""
     shopify_api_version: str = "2024-10"
 
+    # Multi-merchant mapping: JSON object { "<whatsapp_phone>": { store_domain, ... } }
+    merchants_json: str = ""
+
+    # Bulk-upload safeguards
+    max_concurrent_uploads: int = 3
+    dedup_ttl_seconds: int = 3600
+    dedup_max_entries: int = 10000
+
     host: str = "0.0.0.0"
     port: int = 8000
 
-    @model_validator(mode="after")
-    def require_shopify_credentials(self) -> "Settings":
-        self.shopify_access_token = self.shopify_access_token.strip()
-        self.shopify_client_id = self.shopify_client_id.strip()
-        self.shopify_client_secret = self.shopify_client_secret.strip()
-        has_token = bool(self.shopify_access_token)
-        has_client_creds = bool(self.shopify_client_id and self.shopify_client_secret)
-        if not has_token and not has_client_creds:
-            raise ValueError(
-                "Configure either SHOPIFY_ACCESS_TOKEN or both "
-                "SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET"
-            )
-        return self
+    _merchant_map: dict[str, MerchantConfig] = PrivateAttr(default_factory=dict)
 
     @field_validator("whatsapp_app_secret")
     @classmethod
@@ -49,29 +92,98 @@ class Settings(BaseSettings):
             raise ValueError("WHATSAPP_APP_SECRET must be a non-empty string")
         return secret
 
-    @field_validator("whatsapp_allowed_senders")
-    @classmethod
-    def require_allowed_senders(cls, value: str) -> str:
-        normalized = [
-            "".join(ch for ch in item if ch.isdigit()) for item in value.split(",") if item.strip()
-        ]
-        normalized = [num for num in normalized if num]
-        if not normalized:
-            raise ValueError("WHATSAPP_ALLOWED_SENDERS must contain at least one phone number")
-        return ",".join(normalized)
-
-    @property
-    def allowed_senders(self) -> frozenset[str]:
-        return frozenset(self.whatsapp_allowed_senders.split(","))
-
     @field_validator("shopify_store_domain")
     @classmethod
     def normalize_store_domain(cls, value: str) -> str:
-        domain = value.strip()
-        for prefix in ("https://", "http://"):
-            if domain.startswith(prefix):
-                domain = domain[len(prefix) :]
-        return domain.rstrip("/")
+        return normalize_domain(value)
+
+    @field_validator("max_concurrent_uploads", "dedup_ttl_seconds", "dedup_max_entries")
+    @classmethod
+    def require_positive_int(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("Value must be >= 1")
+        return value
+
+    @model_validator(mode="after")
+    def build_merchant_map(self) -> "Settings":
+        self.shopify_access_token = self.shopify_access_token.strip()
+        self.shopify_client_id = self.shopify_client_id.strip()
+        self.shopify_client_secret = self.shopify_client_secret.strip()
+        self.merchants_json = self.merchants_json.strip()
+
+        merchant_map: dict[str, MerchantConfig] = {}
+
+        # 1. Single-merchant configuration (backwards-compatible)
+        raw_senders = [
+            normalize_phone(item)
+            for item in self.whatsapp_allowed_senders.split(",")
+            if item.strip()
+        ]
+        senders = [num for num in raw_senders if num]
+        has_single_shopify = bool(
+            self.shopify_store_domain
+            or self.shopify_access_token
+            or self.shopify_client_id
+            or self.shopify_client_secret
+        )
+
+        if has_single_shopify or (senders and not self.merchants_json):
+            if not self.shopify_store_domain:
+                raise ValueError(
+                    "SHOPIFY_STORE_DOMAIN must be set when using single-merchant configuration"
+                )
+            default_merchant = MerchantConfig(
+                store_domain=self.shopify_store_domain,
+                access_token=self.shopify_access_token,
+                client_id=self.shopify_client_id,
+                client_secret=self.shopify_client_secret,
+                api_version=self.shopify_api_version,
+            )
+            if not senders and not self.merchants_json:
+                raise ValueError("WHATSAPP_ALLOWED_SENDERS must contain at least one phone number")
+            for sender in senders:
+                merchant_map[sender] = default_merchant
+
+        # 2. Multi-merchant JSON mapping (overrides default store if the same sender is listed)
+        if self.merchants_json:
+            try:
+                parsed = json.loads(self.merchants_json)
+            except json.JSONDecodeError as exc:
+                raise ValueError("MERCHANTS_JSON must be valid JSON") from exc
+            if not isinstance(parsed, dict) or not parsed:
+                raise ValueError(
+                    "MERCHANTS_JSON must be a non-empty JSON object mapping phone -> config"
+                )
+            for raw_phone, raw_cfg in parsed.items():
+                phone = normalize_phone(str(raw_phone))
+                if not phone:
+                    raise ValueError("MERCHANTS_JSON keys must be valid phone numbers")
+                if not isinstance(raw_cfg, dict):
+                    raise ValueError(f"MERCHANTS_JSON entry for {phone} must be a JSON object")
+                cfg_data = dict(raw_cfg)
+                cfg_data.setdefault("api_version", self.shopify_api_version)
+                merchant_map[phone] = MerchantConfig(**cfg_data)
+
+        if not merchant_map:
+            raise ValueError(
+                "Configure either single-merchant (WHATSAPP_ALLOWED_SENDERS + SHOPIFY_*) "
+                "or multi-merchant MERCHANTS_JSON"
+            )
+
+        self.whatsapp_allowed_senders = ",".join(merchant_map.keys())
+        self._merchant_map = merchant_map
+        return self
+
+    @property
+    def merchant_map(self) -> dict[str, MerchantConfig]:
+        return dict(self._merchant_map)
+
+    @property
+    def allowed_senders(self) -> frozenset[str]:
+        return frozenset(self._merchant_map.keys())
+
+    def get_merchant(self, sender: str) -> MerchantConfig | None:
+        return self._merchant_map.get(normalize_phone(sender))
 
 
 @lru_cache

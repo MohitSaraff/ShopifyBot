@@ -29,3 +29,11 @@ services:
         sync: false
       - key: SHOPIFY_API_VERSION
         value: "2024-10"
+      - key: MERCHANTS_JSON
+        sync: false
+      - key: MAX_CONCURRENT_UPLOADS
+        value: "3"
+      - key: DEDUP_TTL_SECONDS
+        value: "3600"
+      - key: DEDUP_MAX_ENTRIES
+        value: "10000"
