@@ -24,6 +24,21 @@ def test_parse_create_currency_symbol_and_pipe_in_description() -> None:
     assert cmd.description == "Handcrafted | 100% full-grain leather"
 
 
+@pytest.mark.parametrize(
+    ("raw_price", "expected"),
+    [
+        ("€49,99", "49.99"),
+        ("49,5", "49.50"),
+        ("€1.250,99", "1250.99"),
+        ("1,250", "1250.00"),
+        ("$1,250.50", "1250.50"),
+    ],
+)
+def test_parse_price_formats(raw_price: str, expected: str) -> None:
+    cmd = parse_product_caption(f"Shirt | {raw_price} | Cotton shirt")
+    assert cmd.price == expected
+
+
 def test_parse_update_command() -> None:
     cmd = parse_product_caption("update 8234567890 | Blue Linen Shirt | 39.00 | On sale now")
     assert cmd == ProductCommand(
