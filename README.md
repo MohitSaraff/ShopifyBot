@@ -1,1 +1,116 @@
 # ShopifyBot
+
+Single-merchant MVP that lets a Shopify merchant create or update Shopify products by sending a WhatsApp message with a product photo and structured caption.
+
+## How It Works
+
+1. Merchant sends a WhatsApp message with an image and caption:
+   ```text
+   Blue Linen Shirt | 49.99 | Breathable 100% linen summer shirt
+   ```
+2. Meta WhatsApp Cloud API delivers a `POST /webhook` event to this FastAPI server.
+3. The server parses the caption, downloads the image from Meta's Graph API media endpoint, and uploads it as a base64 attachment to Shopify's Admin REST API (`POST /admin/api/2024-10/products.json`).
+4. The server replies on WhatsApp with the new product's ID, storefront URL, and Shopify Admin URL.
+
+### Updating an Existing Product
+
+Send an image (or plain text if keeping existing images) with:
+
+```text
+update <product_id> | Blue Linen Shirt | 39.99 | Now on summer sale
+```
+
+This calls `PUT /admin/api/2024-10/products/<product_id>.json` and replies with the updated product URLs.
+
+---
+
+## Architecture
+
+- **Backend**: Python 3.10+, FastAPI, Uvicorn, `httpx`, `pydantic-settings`
+- **`src/shopify_bot/app.py`**: `GET /health`, `GET /webhook` (Meta verification), `POST /webhook` (signature check + background message processing)
+- **`src/shopify_bot/parser.py`**: Structured caption parser (`Name | Price | Description` and `update <id> | ...`)
+- **`src/shopify_bot/whatsapp.py`**: Meta WhatsApp Cloud API client (media metadata + binary download, text replies, `X-Hub-Signature-256` verification)
+- **`src/shopify_bot/shopify.py`**: Shopify Admin REST API client (`create_product`, `update_product`, base64 image attachment encoding)
+- **`src/shopify_bot/config.py`**: Environment-variable configuration
+
+---
+
+## Setup Guide
+
+### 1. Shopify Custom App Token
+
+1. In your Shopify Admin, go to **Settings → Apps and sales channels → Develop apps**.
+2. Click **Create an app** (e.g. `ShopifyBot`) and open **Configure Admin API scopes**.
+3. Enable `write_products` (and `read_products`), then click **Save**.
+4. Click **Install app** and copy the **Admin API access token** (`shpat_...`).
+5. Note your store domain (e.g. `your-store.myshopify.com`).
+
+### 2. Meta WhatsApp Cloud API App
+
+1. Go to [Meta for Developers](https://developers.facebook.com/) → **My Apps → Create App** → choose **Business** type.
+2. Add the **WhatsApp** product to the app.
+3. Under **WhatsApp → API Setup**:
+   - Copy the **Phone number ID** (`WHATSAPP_PHONE_NUMBER_ID`).
+   - Generate a **Temporary access token** for testing, or create a permanent **System User** token in Meta Business Settings with `whatsapp_business_messaging` and `whatsapp_business_management` permissions (`WHATSAPP_ACCESS_TOKEN`).
+   - Add your personal WhatsApp number to the **To** test recipient list (required while in test mode).
+4. Optional (recommended for production): copy **App Settings → Basic → App Secret** into `WHATSAPP_APP_SECRET` to enforce `X-Hub-Signature-256` verification on `POST /webhook`.
+
+### 3. Configure Environment & Run Locally
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+
+cp .env.example .env
+# Edit .env with your WhatsApp and Shopify credentials
+
+shopify-bot
+# Or: uvicorn shopify_bot.app:app --host 0.0.0.0 --port 8000 --reload
+```
+
+### 4. Expose Local Server & Verify Webhook
+
+Meta requires a public HTTPS URL for webhooks. For local development, start a tunnel (e.g. [ngrok](https://ngrok.com/) or Cloudflare Tunnel):
+
+```bash
+ngrok http 8000
+```
+
+Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
+
+1. Click **Edit**.
+2. Set **Callback URL** to `https://<your-tunnel-domain>/webhook`.
+3. Set **Verify token** to the exact `WHATSAPP_VERIFY_TOKEN` value from your `.env`.
+4. Click **Verify and save** (Meta sends `GET /webhook?hub.mode=subscribe&hub.verify_token=...&hub.challenge=...`).
+5. Under **Webhook fields**, subscribe to **`messages`**.
+
+---
+
+## Environment Variables
+
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `WHATSAPP_VERIFY_TOKEN` | Yes | — | Shared secret used by Meta during `GET /webhook` verification |
+| `WHATSAPP_ACCESS_TOKEN` | Yes | — | Meta Graph API Bearer token for media downloads and replies |
+| `WHATSAPP_PHONE_NUMBER_ID` | Yes | — | WhatsApp Business phone number ID |
+| `WHATSAPP_APP_SECRET` | No | `""` | If set, validates `X-Hub-Signature-256` on `POST /webhook` |
+| `WHATSAPP_API_VERSION` | No | `v21.0` | Meta Graph API version |
+| `SHOPIFY_STORE_DOMAIN` | Yes | — | Shopify store domain (e.g. `your-store.myshopify.com`) |
+| `SHOPIFY_ACCESS_TOKEN` | Yes | — | Shopify Custom App Admin API access token (`shpat_...`) |
+| `SHOPIFY_API_VERSION` | No | `2024-10` | Shopify Admin REST API version |
+| `HOST` | No | `0.0.0.0` | Server bind address |
+| `PORT` | No | `8000` | Server bind port |
+
+---
+
+## Development & Tests
+
+```bash
+# Run test suite
+.venv/bin/pytest
+
+# Lint & format check
+.venv/bin/ruff check src tests
+.venv/bin/ruff format --check src tests
+```
