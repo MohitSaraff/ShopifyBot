@@ -113,43 +113,8 @@ class Settings(BaseSettings):
 
         merchant_map: dict[str, MerchantConfig] = {}
 
-        # 1. Single-merchant configuration (backwards-compatible)
-        raw_senders = [
-            normalize_phone(item)
-            for item in self.whatsapp_allowed_senders.split(",")
-            if item.strip()
-        ]
-        senders = [num for num in raw_senders if num]
-        has_single_shopify = bool(
-            self.shopify_store_domain
-            or self.shopify_access_token
-            or self.shopify_client_id
-            or self.shopify_client_secret
-        )
-
-        # When MERCHANTS_JSON is set and WHATSAPP_ALLOWED_SENDERS is empty, ignore any
-        # leftover single-merchant SHOPIFY_* values because no sender routes to them.
-        should_build_single = (
-            not self.merchants_json and (has_single_shopify or bool(senders))
-        ) or (bool(self.merchants_json) and bool(senders))
-        if should_build_single:
-            if not self.shopify_store_domain:
-                raise ValueError(
-                    "SHOPIFY_STORE_DOMAIN must be set when using single-merchant configuration"
-                )
-            default_merchant = MerchantConfig(
-                store_domain=self.shopify_store_domain,
-                access_token=self.shopify_access_token,
-                client_id=self.shopify_client_id,
-                client_secret=self.shopify_client_secret,
-                api_version=self.shopify_api_version,
-            )
-            if not senders and not self.merchants_json:
-                raise ValueError("WHATSAPP_ALLOWED_SENDERS must contain at least one phone number")
-            for sender in senders:
-                merchant_map[sender] = default_merchant
-
-        # 2. Multi-merchant JSON mapping (overrides default store if the same sender is listed)
+        # 1. Multi-merchant JSON mapping (parsed first so senders covered by it don't
+        # require default single-merchant SHOPIFY_* settings)
         if self.merchants_json:
             try:
                 parsed = json.loads(self.merchants_json)
@@ -168,6 +133,40 @@ class Settings(BaseSettings):
                 cfg_data = dict(raw_cfg)
                 cfg_data.setdefault("api_version", self.shopify_api_version)
                 merchant_map[phone] = MerchantConfig(**cfg_data)
+
+        # 2. Single-merchant configuration (backwards-compatible; only required when
+        # MERCHANTS_JSON is not set or when WHATSAPP_ALLOWED_SENDERS includes a sender
+        # not already mapped in MERCHANTS_JSON)
+        raw_senders = [
+            normalize_phone(item)
+            for item in self.whatsapp_allowed_senders.split(",")
+            if item.strip()
+        ]
+        senders = [num for num in raw_senders if num]
+        unmapped_senders = [num for num in senders if num not in merchant_map]
+        has_single_shopify = bool(
+            self.shopify_store_domain
+            or self.shopify_access_token
+            or self.shopify_client_id
+            or self.shopify_client_secret
+        )
+
+        if unmapped_senders or (not merchant_map and (has_single_shopify or bool(senders))):
+            if not self.shopify_store_domain:
+                raise ValueError(
+                    "SHOPIFY_STORE_DOMAIN must be set when using single-merchant configuration"
+                )
+            default_merchant = MerchantConfig(
+                store_domain=self.shopify_store_domain,
+                access_token=self.shopify_access_token,
+                client_id=self.shopify_client_id,
+                client_secret=self.shopify_client_secret,
+                api_version=self.shopify_api_version,
+            )
+            if not senders and not merchant_map:
+                raise ValueError("WHATSAPP_ALLOWED_SENDERS must contain at least one phone number")
+            for sender in unmapped_senders:
+                merchant_map[sender] = default_merchant
 
         if not merchant_map:
             raise ValueError(

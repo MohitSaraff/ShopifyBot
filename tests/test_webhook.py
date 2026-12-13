@@ -566,6 +566,29 @@ def test_merchants_json_overrides_default_store_and_validates_errors() -> None:
     client_a = cfg_pure.get_merchant("917001776853")
     assert client_a is not None and client_a.store_domain == "client-a.myshopify.com"
 
+    # Retained WHATSAPP_ALLOWED_SENDERS already covered by MERCHANTS_JSON needs no default store
+    cfg_retained = Settings(
+        whatsapp_verify_token="v",
+        whatsapp_access_token="t",
+        whatsapp_phone_number_id="1",
+        whatsapp_app_secret="s",
+        whatsapp_allowed_senders="917001776853",
+        shopify_store_domain="",
+        shopify_access_token="",
+        shopify_client_id="",
+        shopify_client_secret="",
+        merchants_json=json.dumps(
+            {
+                "917001776853": {
+                    "store_domain": "client-a.myshopify.com",
+                    "access_token": "shpat_a",
+                }
+            }
+        ),
+    )
+    retained = cfg_retained.get_merchant("917001776853")
+    assert retained is not None and retained.store_domain == "client-a.myshopify.com"
+
 
 @respx.mock
 def test_media_timeout_in_batch_does_not_abort_later_uploads() -> None:
