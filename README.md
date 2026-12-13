@@ -87,7 +87,20 @@ Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
 2. Set **Callback URL** to `https://<your-tunnel-domain>/webhook`.
 3. Set **Verify token** to the exact `WHATSAPP_VERIFY_TOKEN` value from your `.env`.
 4. Click **Verify and save** (Meta sends `GET /webhook?hub.mode=subscribe&hub.verify_token=...&hub.challenge=...`).
-5. Under **Webhook fields**, subscribe to **`messages`**.
+5. Under **Webhook fields**, subscribe to **`messages`** (and ensure your WhatsApp Business Account is subscribed to your app via `POST https://graph.facebook.com/v21.0/<WABA_ID>/subscribed_apps` if messages aren't arriving).
+
+### 5. Deploy Free (Render or Docker)
+
+- **Render (Free tier via Blueprint):**
+  1. Push this repo to GitHub and open [Render](https://dashboard.render.com/) → **New → Blueprint**, then select `MohitSaraff/ShopifyBot`.
+  2. Render reads `render.yaml` automatically — fill in the prompted environment variables (`WHATSAPP_*` and `SHOPIFY_*`). Use a permanent Meta **System User** token for `WHATSAPP_ACCESS_TOKEN` so it doesn't expire after 24 hours.
+  3. Once live, set Meta's Webhook Callback URL to `https://<your-render-service>.onrender.com/webhook`.
+  4. *(Optional)* Render's free tier spins down after 15 minutes of inactivity; add a free ping monitor (e.g. UptimeRobot or cron-job.org) to `GET https://<your-render-service>.onrender.com/health` every 14 minutes to avoid cold-start delays on incoming WhatsApp webhooks.
+- **Docker:**
+  ```bash
+  docker build -t shopify-bot .
+  docker run --env-file .env -p 8000:8000 shopify-bot
+  ```
 
 ---
 
