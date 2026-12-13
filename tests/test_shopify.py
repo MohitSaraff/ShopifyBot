@@ -197,3 +197,130 @@ async def test_create_product_api_error_raises() -> None:
                 body_html="<p>Bad</p>",
                 variants=[{"price": "10.00"}],
             )
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_create_product_retries_on_429_respecting_retry_after() -> None:
+    route = respx.post("https://demo-store.myshopify.com/admin/api/2024-10/products.json").mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "0"}, text="Too Many Requests"),
+            httpx.Response(503, text="Service Unavailable"),
+            httpx.Response(
+                201,
+                json={
+                    "product": {
+                        "id": 777,
+                        "title": "Retry Shirt",
+                        "handle": "retry-shirt",
+                    }
+                },
+            ),
+        ]
+    )
+
+    async with httpx.AsyncClient() as http_client:
+        client = ShopifyClient(
+            store_domain="demo-store.myshopify.com",
+            access_token="shpat_test_token",
+            http_client=http_client,
+            max_retries=3,
+            base_retry_delay=0.0,
+        )
+        product = await client.create_product(
+            title="Retry Shirt",
+            body_html="<p>Retried cleanly</p>",
+            variants=[{"price": "19.99"}],
+        )
+
+    assert route.call_count == 3
+    assert product.id == 777
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_create_product_429_exhausts_retries_and_raises() -> None:
+    route = respx.post("https://demo-store.myshopify.com/admin/api/2024-10/products.json").mock(
+        return_value=httpx.Response(429, headers={"Retry-After": "0"}, text="Rate limited")
+    )
+
+    async with httpx.AsyncClient() as http_client:
+        client = ShopifyClient(
+            store_domain="demo-store.myshopify.com",
+            access_token="shpat_test_token",
+            http_client=http_client,
+            max_retries=2,
+            base_retry_delay=0.0,
+        )
+        with pytest.raises(ShopifyError, match="429"):
+            await client.create_product(
+                title="Burst Shirt",
+                body_html="<p>Too fast</p>",
+                variants=[{"price": "19.99"}],
+            )
+
+    assert route.call_count == 3
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_oauth_token_refreshed_on_401() -> None:
+    oauth_route = respx.post("https://demo-store.myshopify.com/admin/oauth/access_token").mock(
+        side_effect=[
+            httpx.Response(200, json={"access_token": "shpat_stale", "expires_in": 3600}),
+            httpx.Response(200, json={"access_token": "shpat_fresh", "expires_in": 3600}),
+        ]
+    )
+    create_route = respx.post(
+        "https://demo-store.myshopify.com/admin/api/2024-10/products.json"
+    ).mock(
+        side_effect=[
+            httpx.Response(401, text="Unauthorized"),
+            httpx.Response(
+                201,
+                json={"product": {"id": 888, "title": "Fresh", "handle": "fresh"}},
+            ),
+        ]
+    )
+
+    async with httpx.AsyncClient() as http_client:
+        client = ShopifyClient(
+            store_domain="demo-store.myshopify.com",
+            client_id="cid",
+            client_secret="shpss_secret",
+            http_client=http_client,
+            base_retry_delay=0.0,
+        )
+        product = await client.create_product(
+            title="Fresh", body_html="<p>Ok</p>", variants=[{"price": "9.99"}]
+        )
+
+    assert oauth_route.call_count == 2
+    assert create_route.call_count == 2
+    assert create_route.calls.last.request.headers["X-Shopify-Access-Token"] == "shpat_fresh"
+    assert product.id == 888
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_create_product_does_not_retry_on_read_timeout() -> None:
+    route = respx.post("https://demo-store.myshopify.com/admin/api/2024-10/products.json").mock(
+        side_effect=httpx.ReadTimeout("response timed out")
+    )
+
+    async with httpx.AsyncClient() as http_client:
+        client = ShopifyClient(
+            store_domain="demo-store.myshopify.com",
+            access_token="shpat_test_token",
+            http_client=http_client,
+            max_retries=3,
+            base_retry_delay=0.0,
+        )
+        with pytest.raises(ShopifyError, match="network error"):
+            await client.create_product(
+                title="No Duplicate",
+                body_html="<p>Test</p>",
+                variants=[{"price": "19.99"}],
+            )
+
+    assert route.call_count == 1

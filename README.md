@@ -1,6 +1,6 @@
 # ShopifyBot
 
-Single-merchant MVP that lets a Shopify merchant create or update Shopify products by sending a WhatsApp message with a product photo and structured caption.
+WhatsApp-to-Shopify webhook server that lets one or multiple Shopify merchants create and update products by sending a WhatsApp message with a product photo and structured caption.
 
 ## How It Works
 
@@ -112,15 +112,39 @@ Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
 | `WHATSAPP_ACCESS_TOKEN` | Yes | — | Meta Graph API Bearer token for media downloads and replies |
 | `WHATSAPP_PHONE_NUMBER_ID` | Yes | — | WhatsApp Business phone number ID |
 | `WHATSAPP_APP_SECRET` | Yes | — | Meta App Secret used to validate `X-Hub-Signature-256` on `POST /webhook` |
-| `WHATSAPP_ALLOWED_SENDERS` | Yes | — | Comma-separated merchant WhatsApp phone numbers (digits, e.g. `15551234567`) authorized to manage products |
+| `WHATSAPP_ALLOWED_SENDERS` | Single-merchant | `""` | Comma-separated merchant WhatsApp phone numbers (digits, e.g. `15551234567`) authorized for the default store |
 | `WHATSAPP_API_VERSION` | No | `v21.0` | Meta Graph API version |
-| `SHOPIFY_STORE_DOMAIN` | Yes | — | Shopify store domain (e.g. `your-store.myshopify.com`) |
+| `SHOPIFY_STORE_DOMAIN` | Single-merchant | `""` | Default Shopify store domain (e.g. `your-store.myshopify.com`) |
 | `SHOPIFY_CLIENT_ID` | Option A | `""` | Shopify Dev Dashboard app Client ID (used with `SHOPIFY_CLIENT_SECRET`) |
 | `SHOPIFY_CLIENT_SECRET` | Option A | `""` | Shopify Dev Dashboard app Client secret (`shpss_...`) for `client_credentials` auth |
 | `SHOPIFY_ACCESS_TOKEN` | Option B | `""` | Legacy Shopify Admin custom app static token (`shpat_...`) |
 | `SHOPIFY_API_VERSION` | No | `2024-10` | Shopify Admin REST API version |
+| `MERCHANTS_JSON` | Multi-merchant | `""` | JSON object mapping WhatsApp phone numbers to `{store_domain, access_token \| client_id + client_secret, api_version?}` (overrides default store per sender) |
+| `MAX_CONCURRENT_UPLOADS` | No | `3` | Maximum concurrent image download + Shopify upload tasks |
+| `DEDUP_TTL_SECONDS` | No | `3600` | TTL (seconds) for ignoring retried duplicate WhatsApp `message.id` webhooks |
+| `DEDUP_MAX_ENTRIES` | No | `10000` | Maximum cached message IDs in the webhook deduplicator |
 | `HOST` | No | `0.0.0.0` | Server bind address |
 | `PORT` | No | `8000` | Server bind port |
+
+### Multi-Merchant Setup (`MERCHANTS_JSON`)
+
+To serve multiple clients from a single ShopifyBot deployment and WhatsApp number, set `MERCHANTS_JSON` to map each client's WhatsApp number (digits) to their Shopify store credentials:
+
+```json
+{
+  "917001776853": {
+    "store_domain": "store-a.myshopify.com",
+    "client_id": "client-id-a",
+    "client_secret": "shpss_secret_a"
+  },
+  "919876543210": {
+    "store_domain": "store-b.myshopify.com",
+    "access_token": "shpat_token_b"
+  }
+}
+```
+
+When `MERCHANTS_JSON` is set alongside single-merchant env vars, entries in `MERCHANTS_JSON` override the default store for matching senders.
 
 ---
 
