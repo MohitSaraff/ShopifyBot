@@ -17,12 +17,17 @@ from shopify_bot.whatsapp import WhatsAppClient
 DEFAULT_APP_SECRET = "test-app-secret"
 
 
-def _make_settings(*, app_secret: str = DEFAULT_APP_SECRET) -> Settings:
+def _make_settings(
+    *,
+    app_secret: str = DEFAULT_APP_SECRET,
+    allowed_senders: str = "15551234567",
+) -> Settings:
     return Settings(
         whatsapp_verify_token="verify-secret",
         whatsapp_access_token="wa-token",
         whatsapp_phone_number_id="100200300",
         whatsapp_app_secret=app_secret,
+        whatsapp_allowed_senders=allowed_senders,
         shopify_store_domain="demo-store.myshopify.com",
         shopify_access_token="shpat_token",
     )
@@ -280,3 +285,21 @@ def test_webhook_signature_enforced_when_app_secret_set() -> None:
         headers={"Content-Type": "application/json", "X-Hub-Signature-256": valid_sig},
     )
     assert good.status_code == 200
+
+
+@respx.mock
+def test_unapproved_sender_is_ignored() -> None:
+    shopify_route = respx.post(
+        "https://demo-store.myshopify.com/admin/api/2024-10/products.json"
+    ).mock(return_value=httpx.Response(201, json={"product": {"id": 1}}))
+
+    app = create_app(settings=_make_settings(allowed_senders="15559999999"))
+    client = TestClient(app)
+
+    resp = _post_signed(
+        client,
+        _image_webhook_payload("Blue Linen Shirt | 49.99 | Breathable summer shirt"),
+    )
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "queued": 0}
+    assert not shopify_route.called

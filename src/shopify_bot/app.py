@@ -222,13 +222,22 @@ def create_app(
             raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
 
         messages = _extract_messages(payload)
-        if messages:
+        allowed = cfg.allowed_senders
+        authorized_messages: list[dict[str, Any]] = []
+        for msg in messages:
+            sender = "".join(ch for ch in str(msg.get("from", "")) if ch.isdigit())
+            if sender not in allowed:
+                logger.warning("Ignoring WhatsApp message from unauthorized sender %s", sender)
+                continue
+            authorized_messages.append(msg)
+
+        if authorized_messages:
             wa_client = _get_whatsapp_client(cfg)
             sh_client = _get_shopify_client(cfg)
-            for msg in messages:
+            for msg in authorized_messages:
                 background_tasks.add_task(process_whatsapp_message, msg, wa_client, sh_client)
 
-        return {"status": "ok", "queued": len(messages)}
+        return {"status": "ok", "queued": len(authorized_messages)}
 
     return app
 

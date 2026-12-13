@@ -95,6 +95,7 @@ Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
 | `WHATSAPP_ACCESS_TOKEN` | Yes | — | Meta Graph API Bearer token for media downloads and replies |
 | `WHATSAPP_PHONE_NUMBER_ID` | Yes | — | WhatsApp Business phone number ID |
 | `WHATSAPP_APP_SECRET` | Yes | — | Meta App Secret used to validate `X-Hub-Signature-256` on `POST /webhook` |
+| `WHATSAPP_ALLOWED_SENDERS` | Yes | — | Comma-separated merchant WhatsApp phone numbers (digits, e.g. `15551234567`) authorized to manage products |
 | `WHATSAPP_API_VERSION` | No | `v21.0` | Meta Graph API version |
 | `SHOPIFY_STORE_DOMAIN` | Yes | — | Shopify store domain (e.g. `your-store.myshopify.com`) |
 | `SHOPIFY_ACCESS_TOKEN` | Yes | — | Shopify Custom App Admin API access token (`shpat_...`) |
