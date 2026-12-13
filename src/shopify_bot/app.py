@@ -175,14 +175,21 @@ def create_app(
             api_version=cfg.whatsapp_api_version,
         )
 
+    cached_shopify_client: ShopifyClient | None = None
+
     def _get_shopify_client(cfg: Settings) -> ShopifyClient:
+        nonlocal cached_shopify_client
         if shopify_client is not None:
             return shopify_client
-        return ShopifyClient(
-            store_domain=cfg.shopify_store_domain,
-            access_token=cfg.shopify_access_token,
-            api_version=cfg.shopify_api_version,
-        )
+        if cached_shopify_client is None:
+            cached_shopify_client = ShopifyClient(
+                store_domain=cfg.shopify_store_domain,
+                access_token=cfg.shopify_access_token,
+                client_id=cfg.shopify_client_id,
+                client_secret=cfg.shopify_client_secret,
+                api_version=cfg.shopify_api_version,
+            )
+        return cached_shopify_client
 
     @app.get("/health")
     async def health() -> dict[str, str]:

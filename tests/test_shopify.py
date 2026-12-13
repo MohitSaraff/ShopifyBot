@@ -132,6 +132,53 @@ async def test_update_product_preserves_existing_variant_ids() -> None:
 
 @respx.mock
 @pytest.mark.asyncio
+async def test_client_credentials_token_exchange_and_caching() -> None:
+    oauth_route = respx.post("https://demo-store.myshopify.com/admin/oauth/access_token").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "access_token": "shpat_minted_token",
+                "scope": "write_products",
+                "expires_in": 86399,
+            },
+        )
+    )
+    create_route = respx.post(
+        "https://demo-store.myshopify.com/admin/api/2024-10/products.json"
+    ).mock(
+        return_value=httpx.Response(
+            201,
+            json={
+                "product": {
+                    "id": 123,
+                    "title": "Test",
+                    "handle": "test",
+                }
+            },
+        )
+    )
+
+    async with httpx.AsyncClient() as http_client:
+        client = ShopifyClient(
+            store_domain="demo-store.myshopify.com",
+            client_id="client-id-123",
+            client_secret="shpss_secret",
+            http_client=http_client,
+        )
+        await client.create_product(
+            title="Test", body_html="<p>Hi</p>", variants=[{"price": "1.00"}]
+        )
+        await client.create_product(
+            title="Test", body_html="<p>Hi</p>", variants=[{"price": "1.00"}]
+        )
+
+    assert oauth_route.call_count == 1
+    assert create_route.call_count == 2
+    assert create_route.calls.last.request.headers["X-Shopify-Access-Token"] == "shpat_minted_token"
+
+
+@respx.mock
+@pytest.mark.asyncio
 async def test_create_product_api_error_raises() -> None:
     respx.post("https://demo-store.myshopify.com/admin/api/2024-10/products.json").mock(
         return_value=httpx.Response(422, text='{"errors": "invalid"}')

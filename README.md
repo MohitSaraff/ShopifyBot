@@ -37,13 +37,17 @@ This calls `PUT /admin/api/2024-10/products/<product_id>.json` and replies with 
 
 ## Setup Guide
 
-### 1. Shopify Custom App Token
+### 1. Shopify App Credentials
 
-1. In your Shopify Admin, go to **Settings → Apps and sales channels → Develop apps**.
-2. Click **Create an app** (e.g. `ShopifyBot`) and open **Configure Admin API scopes**.
-3. Enable `write_products` (and `read_products`), then click **Save**.
-4. Click **Install app** and copy the **Admin API access token** (`shpat_...`).
-5. Note your store domain (e.g. `your-store.myshopify.com`).
+ShopifyBot supports both **Shopify Dev Dashboard apps** (recommended) and legacy Admin custom apps:
+
+- **Option A — Shopify Dev Dashboard (`dev.shopify.com`)**:
+  1. Create an app in the Shopify Dev Dashboard, add `write_products` and `read_products` scopes in **Versions**, release, and install it on your store.
+  2. In **Settings → Credentials**, copy **Client ID** (`SHOPIFY_CLIENT_ID`) and **Client secret** (`SHOPIFY_CLIENT_SECRET`, starts with `shpss_`).
+  3. ShopifyBot automatically exchanges them via the `client_credentials` OAuth grant and refreshes the 24-hour Admin API token before expiry.
+- **Option B — Legacy Admin custom app**:
+  1. In Shopify Admin, go to **Settings → Apps and sales channels → Develop apps**, enable `write_products` / `read_products`, install the app, and copy the static **Admin API access token** (`SHOPIFY_ACCESS_TOKEN`, starts with `shpat_`).
+- In either case, set `SHOPIFY_STORE_DOMAIN` to your store domain (e.g. `your-store.myshopify.com`).
 
 ### 2. Meta WhatsApp Cloud API App
 
@@ -98,7 +102,9 @@ Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
 | `WHATSAPP_ALLOWED_SENDERS` | Yes | — | Comma-separated merchant WhatsApp phone numbers (digits, e.g. `15551234567`) authorized to manage products |
 | `WHATSAPP_API_VERSION` | No | `v21.0` | Meta Graph API version |
 | `SHOPIFY_STORE_DOMAIN` | Yes | — | Shopify store domain (e.g. `your-store.myshopify.com`) |
-| `SHOPIFY_ACCESS_TOKEN` | Yes | — | Shopify Custom App Admin API access token (`shpat_...`) |
+| `SHOPIFY_CLIENT_ID` | Option A | `""` | Shopify Dev Dashboard app Client ID (used with `SHOPIFY_CLIENT_SECRET`) |
+| `SHOPIFY_CLIENT_SECRET` | Option A | `""` | Shopify Dev Dashboard app Client secret (`shpss_...`) for `client_credentials` auth |
+| `SHOPIFY_ACCESS_TOKEN` | Option B | `""` | Legacy Shopify Admin custom app static token (`shpat_...`) |
 | `SHOPIFY_API_VERSION` | No | `2024-10` | Shopify Admin REST API version |
 | `HOST` | No | `0.0.0.0` | Server bind address |
 | `PORT` | No | `8000` | Server bind port |

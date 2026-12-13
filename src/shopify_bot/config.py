@@ -2,7 +2,7 @@
 
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -19,11 +19,26 @@ class Settings(BaseSettings):
     whatsapp_api_version: str = "v21.0"
 
     shopify_store_domain: str
-    shopify_access_token: str
+    shopify_access_token: str = ""
+    shopify_client_id: str = ""
+    shopify_client_secret: str = ""
     shopify_api_version: str = "2024-10"
 
     host: str = "0.0.0.0"
     port: int = 8000
+
+    @model_validator(mode="after")
+    def require_shopify_credentials(self) -> "Settings":
+        has_token = bool(self.shopify_access_token.strip())
+        has_client_creds = bool(
+            self.shopify_client_id.strip() and self.shopify_client_secret.strip()
+        )
+        if not has_token and not has_client_creds:
+            raise ValueError(
+                "Configure either SHOPIFY_ACCESS_TOKEN or both "
+                "SHOPIFY_CLIENT_ID and SHOPIFY_CLIENT_SECRET"
+            )
+        return self
 
     @field_validator("whatsapp_app_secret")
     @classmethod
