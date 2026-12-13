@@ -542,3 +542,26 @@ def test_merchants_json_overrides_default_store_and_validates_errors() -> None:
             whatsapp_app_secret="s",
             merchants_json="not-valid-json",
         )
+
+    # Pure MERCHANTS_JSON mode with no allowed senders ignores leftover SHOPIFY_STORE_DOMAIN
+    cfg_pure = Settings(
+        whatsapp_verify_token="v",
+        whatsapp_access_token="t",
+        whatsapp_phone_number_id="1",
+        whatsapp_app_secret="s",
+        whatsapp_allowed_senders="",
+        shopify_store_domain="leftover-store.myshopify.com",
+        shopify_access_token="",
+        shopify_client_id="",
+        shopify_client_secret="",
+        merchants_json=json.dumps(
+            {
+                "917001776853": {
+                    "store_domain": "client-a.myshopify.com",
+                    "access_token": "shpat_a",
+                }
+            }
+        ),
+    )
+    client_a = cfg_pure.get_merchant("917001776853")
+    assert client_a is not None and client_a.store_domain == "client-a.myshopify.com"

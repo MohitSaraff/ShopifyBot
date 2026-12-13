@@ -127,7 +127,12 @@ class Settings(BaseSettings):
             or self.shopify_client_secret
         )
 
-        if has_single_shopify or (senders and not self.merchants_json):
+        # When MERCHANTS_JSON is set and WHATSAPP_ALLOWED_SENDERS is empty, ignore any
+        # leftover single-merchant SHOPIFY_* values because no sender routes to them.
+        should_build_single = (
+            not self.merchants_json and (has_single_shopify or bool(senders))
+        ) or (bool(self.merchants_json) and bool(senders))
+        if should_build_single:
             if not self.shopify_store_domain:
                 raise ValueError(
                     "SHOPIFY_STORE_DOMAIN must be set when using single-merchant configuration"
