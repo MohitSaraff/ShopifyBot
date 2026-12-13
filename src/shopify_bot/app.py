@@ -21,7 +21,7 @@ from shopify_bot.shopify import (
     build_image_attachment,
     description_to_html,
 )
-from shopify_bot.whatsapp import WhatsAppClient, WhatsAppError, verify_webhook_signature
+from shopify_bot.whatsapp import WhatsAppClient, verify_webhook_signature
 
 logger = logging.getLogger(__name__)
 
@@ -84,12 +84,15 @@ async def process_whatsapp_message(
     shopify: ShopifyClient,
     semaphore: asyncio.Semaphore | None = None,
 ) -> None:
-    """Handle one incoming WhatsApp message end-to-end."""
-    if semaphore is not None:
-        async with semaphore:
-            await _process_whatsapp_message_inner(message, whatsapp, shopify)
-        return
-    await _process_whatsapp_message_inner(message, whatsapp, shopify)
+    """Handle one incoming WhatsApp message end-to-end without aborting batch siblings."""
+    try:
+        if semaphore is not None:
+            async with semaphore:
+                await _process_whatsapp_message_inner(message, whatsapp, shopify)
+            return
+        await _process_whatsapp_message_inner(message, whatsapp, shopify)
+    except Exception:
+        logger.exception("Unhandled error while processing WhatsApp message %s", message.get("id"))
 
 
 async def _process_whatsapp_message_inner(
@@ -119,7 +122,7 @@ async def _process_whatsapp_message_inner(
 
         try:
             media = await whatsapp.download_media(media_id)
-        except WhatsAppError as exc:
+        except Exception as exc:
             logger.error("WhatsApp media download failed: %s", exc)
             await _safe_reply(
                 whatsapp,

@@ -565,3 +565,73 @@ def test_merchants_json_overrides_default_store_and_validates_errors() -> None:
     )
     client_a = cfg_pure.get_merchant("917001776853")
     assert client_a is not None and client_a.store_domain == "client-a.myshopify.com"
+
+
+@respx.mock
+def test_media_timeout_in_batch_does_not_abort_later_uploads() -> None:
+    respx.get("https://graph.facebook.com/v21.0/media-timeout").mock(
+        side_effect=httpx.ReadTimeout("download timed out")
+    )
+    respx.get("https://graph.facebook.com/v21.0/media-ok").mock(
+        return_value=httpx.Response(
+            200, json={"url": "https://lookaside.fbsbx.com/img/ok", "mime_type": "image/jpeg"}
+        )
+    )
+    respx.get("https://lookaside.fbsbx.com/img/ok").mock(
+        return_value=httpx.Response(200, content=b"ok-bytes")
+    )
+    shopify_route = respx.post(
+        "https://demo-store.myshopify.com/admin/api/2024-10/products.json"
+    ).mock(
+        return_value=httpx.Response(
+            201, json={"product": {"id": 909, "title": "Second Item", "handle": "second-item"}}
+        )
+    )
+    reply_route = respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.reply"}]})
+    )
+
+    app = create_app(settings=_make_settings())
+    client = TestClient(app)
+
+    batch_payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "entry-1",
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "messages": [
+                                {
+                                    "from": "15551234567",
+                                    "id": "wamid.batch1",
+                                    "type": "image",
+                                    "image": {
+                                        "id": "media-timeout",
+                                        "caption": "First Item | 10 | Fails download",
+                                    },
+                                },
+                                {
+                                    "from": "15551234567",
+                                    "id": "wamid.batch2",
+                                    "type": "image",
+                                    "image": {
+                                        "id": "media-ok",
+                                        "caption": "Second Item | 20 | Must still run",
+                                    },
+                                },
+                            ]
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+    resp = _post_signed(client, batch_payload)
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok", "queued": 2}
+    assert shopify_route.call_count == 1
+    assert reply_route.call_count == 2
