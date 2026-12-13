@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     whatsapp_verify_token: str
     whatsapp_access_token: str
     whatsapp_phone_number_id: str
-    whatsapp_app_secret: str = ""
+    whatsapp_app_secret: str
     whatsapp_api_version: str = "v21.0"
 
     shopify_store_domain: str
@@ -23,6 +23,14 @@ class Settings(BaseSettings):
 
     host: str = "0.0.0.0"
     port: int = 8000
+
+    @field_validator("whatsapp_app_secret")
+    @classmethod
+    def require_app_secret(cls, value: str) -> str:
+        secret = value.strip()
+        if not secret:
+            raise ValueError("WHATSAPP_APP_SECRET must be a non-empty string")
+        return secret
 
     @field_validator("shopify_store_domain")
     @classmethod

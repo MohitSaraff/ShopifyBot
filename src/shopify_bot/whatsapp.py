@@ -27,10 +27,8 @@ def verify_webhook_signature(
     signature_header: str | None,
     app_secret: str,
 ) -> bool:
-    """Validate Meta's X-Hub-Signature-256 header using HMAC-SHA256."""
-    if not app_secret:
-        return True
-    if not signature_header or not signature_header.startswith("sha256="):
+    """Validate Meta's X-Hub-Signature-256 header using HMAC-SHA256 (fail-closed)."""
+    if not app_secret or not signature_header or not signature_header.startswith("sha256="):
         return False
     expected = hmac.new(app_secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
     provided = signature_header.split("=", 1)[1]

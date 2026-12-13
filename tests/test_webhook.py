@@ -14,8 +14,10 @@ from shopify_bot.config import Settings
 from shopify_bot.shopify import ShopifyClient
 from shopify_bot.whatsapp import WhatsAppClient
 
+DEFAULT_APP_SECRET = "test-app-secret"
 
-def _make_settings(*, app_secret: str = "") -> Settings:
+
+def _make_settings(*, app_secret: str = DEFAULT_APP_SECRET) -> Settings:
     return Settings(
         whatsapp_verify_token="verify-secret",
         whatsapp_access_token="wa-token",
@@ -23,6 +25,18 @@ def _make_settings(*, app_secret: str = "") -> Settings:
         whatsapp_app_secret=app_secret,
         shopify_store_domain="demo-store.myshopify.com",
         shopify_access_token="shpat_token",
+    )
+
+
+def _post_signed(
+    client: TestClient, payload: dict[str, Any], *, secret: str = DEFAULT_APP_SECRET
+) -> Any:
+    raw_body = json.dumps(payload).encode("utf-8")
+    sig = "sha256=" + hmac.new(secret.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    return client.post(
+        "/webhook",
+        content=raw_body,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig},
     )
 
 
@@ -123,9 +137,9 @@ def test_end_to_end_create_product_from_image_caption() -> None:
     )
     client = TestClient(app)
 
-    resp = client.post(
-        "/webhook",
-        json=_image_webhook_payload("Blue Linen Shirt | 49.99 | Breathable summer shirt"),
+    resp = _post_signed(
+        client,
+        _image_webhook_payload("Blue Linen Shirt | 49.99 | Breathable summer shirt"),
     )
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok", "queued": 1}
@@ -205,7 +219,7 @@ def test_end_to_end_update_product_text_only() -> None:
             }
         ],
     }
-    resp = client.post("/webhook", json=payload)
+    resp = _post_signed(client, payload)
     assert resp.status_code == 200
     assert shopify_route.called
     assert reply_route.called
@@ -222,7 +236,7 @@ def test_malformed_caption_replies_with_help() -> None:
     app = create_app(settings=_make_settings())
     client = TestClient(app)
 
-    resp = client.post("/webhook", json=_image_webhook_payload("Missing price and description"))
+    resp = _post_signed(client, _image_webhook_payload("Missing price and description"))
     assert resp.status_code == 200
     assert reply_route.called
     reply_text = json.loads(reply_route.calls.last.request.content)["text"]["body"]
@@ -234,9 +248,9 @@ def test_status_only_webhook_is_ignored() -> None:
     app = create_app(settings=_make_settings())
     client = TestClient(app)
 
-    resp = client.post(
-        "/webhook",
-        json={
+    resp = _post_signed(
+        client,
+        {
             "object": "whatsapp_business_account",
             "entry": [{"changes": [{"field": "messages", "value": {"statuses": [{"id": "1"}]}}]}],
         },

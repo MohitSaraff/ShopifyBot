@@ -53,7 +53,7 @@ This calls `PUT /admin/api/2024-10/products/<product_id>.json` and replies with 
    - Copy the **Phone number ID** (`WHATSAPP_PHONE_NUMBER_ID`).
    - Generate a **Temporary access token** for testing, or create a permanent **System User** token in Meta Business Settings with `whatsapp_business_messaging` and `whatsapp_business_management` permissions (`WHATSAPP_ACCESS_TOKEN`).
    - Add your personal WhatsApp number to the **To** test recipient list (required while in test mode).
-4. Optional (recommended for production): copy **App Settings → Basic → App Secret** into `WHATSAPP_APP_SECRET` to enforce `X-Hub-Signature-256` verification on `POST /webhook`.
+4. Copy **App Settings → Basic → App Secret** into `WHATSAPP_APP_SECRET` (required to validate `X-Hub-Signature-256` on `POST /webhook`).
 
 ### 3. Configure Environment & Run Locally
 
@@ -94,7 +94,7 @@ Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
 | `WHATSAPP_VERIFY_TOKEN` | Yes | — | Shared secret used by Meta during `GET /webhook` verification |
 | `WHATSAPP_ACCESS_TOKEN` | Yes | — | Meta Graph API Bearer token for media downloads and replies |
 | `WHATSAPP_PHONE_NUMBER_ID` | Yes | — | WhatsApp Business phone number ID |
-| `WHATSAPP_APP_SECRET` | No | `""` | If set, validates `X-Hub-Signature-256` on `POST /webhook` |
+| `WHATSAPP_APP_SECRET` | Yes | — | Meta App Secret used to validate `X-Hub-Signature-256` on `POST /webhook` |
 | `WHATSAPP_API_VERSION` | No | `v21.0` | Meta Graph API version |
 | `SHOPIFY_STORE_DOMAIN` | Yes | — | Shopify store domain (e.g. `your-store.myshopify.com`) |
 | `SHOPIFY_ACCESS_TOKEN` | Yes | — | Shopify Custom App Admin API access token (`shpat_...`) |

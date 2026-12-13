@@ -19,7 +19,8 @@ def test_verify_webhook_signature() -> None:
     assert verify_webhook_signature(body, sig, secret) is True
     assert verify_webhook_signature(body, "sha256=deadbeef", secret) is False
     assert verify_webhook_signature(body, None, secret) is False
-    assert verify_webhook_signature(body, None, "") is True
+    assert verify_webhook_signature(body, sig, "") is False
+    assert verify_webhook_signature(body, None, "") is False
 
 
 @respx.mock
