@@ -303,3 +303,34 @@ def test_unapproved_sender_is_ignored() -> None:
     assert resp.status_code == 200
     assert resp.json() == {"status": "ok", "queued": 0}
     assert not shopify_route.called
+
+
+def test_health_ok_with_valid_settings() -> None:
+    app = create_app(settings=_make_settings())
+    client = TestClient(app)
+
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+def test_health_returns_503_when_settings_invalid(monkeypatch) -> None:
+    for key in (
+        "WHATSAPP_VERIFY_TOKEN",
+        "WHATSAPP_ACCESS_TOKEN",
+        "WHATSAPP_PHONE_NUMBER_ID",
+        "WHATSAPP_APP_SECRET",
+        "WHATSAPP_ALLOWED_SENDERS",
+        "SHOPIFY_STORE_DOMAIN",
+        "SHOPIFY_ACCESS_TOKEN",
+        "SHOPIFY_CLIENT_ID",
+        "SHOPIFY_CLIENT_SECRET",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    app = create_app()
+    client = TestClient(app)
+
+    resp = client.get("/health")
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "Service misconfigured"}

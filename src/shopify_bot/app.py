@@ -8,6 +8,7 @@ from typing import Any
 import uvicorn
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
+from pydantic import ValidationError
 
 from shopify_bot.config import Settings, get_settings
 from shopify_bot.parser import USAGE_HELP, ParseError, parse_product_caption
@@ -193,6 +194,11 @@ def create_app(
 
     @app.get("/health")
     async def health() -> dict[str, str]:
+        try:
+            _get_settings()
+        except ValidationError as exc:
+            logger.error("Health check failed due to invalid configuration: %s", exc)
+            raise HTTPException(status_code=503, detail="Service misconfigured") from exc
         return {"status": "ok"}
 
     @app.get("/webhook", response_class=PlainTextResponse)
