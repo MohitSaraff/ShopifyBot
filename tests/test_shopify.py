@@ -161,6 +161,7 @@ async def test_client_credentials_token_exchange_and_caching() -> None:
     async with httpx.AsyncClient() as http_client:
         client = ShopifyClient(
             store_domain="demo-store.myshopify.com",
+            access_token="   ",
             client_id="client-id-123",
             client_secret="shpss_secret",
             http_client=http_client,

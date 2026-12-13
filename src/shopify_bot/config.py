@@ -29,10 +29,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def require_shopify_credentials(self) -> "Settings":
-        has_token = bool(self.shopify_access_token.strip())
-        has_client_creds = bool(
-            self.shopify_client_id.strip() and self.shopify_client_secret.strip()
-        )
+        self.shopify_access_token = self.shopify_access_token.strip()
+        self.shopify_client_id = self.shopify_client_id.strip()
+        self.shopify_client_secret = self.shopify_client_secret.strip()
+        has_token = bool(self.shopify_access_token)
+        has_client_creds = bool(self.shopify_client_id and self.shopify_client_secret)
         if not has_token and not has_client_creds:
             raise ValueError(
                 "Configure either SHOPIFY_ACCESS_TOKEN or both "

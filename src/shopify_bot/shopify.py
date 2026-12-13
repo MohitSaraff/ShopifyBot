@@ -52,6 +52,9 @@ class ShopifyClient:
         api_version: str = "2024-10",
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
+        access_token = access_token.strip()
+        client_id = client_id.strip()
+        client_secret = client_secret.strip()
         if not access_token and not (client_id and client_secret):
             raise ValueError("Provide either access_token or both client_id and client_secret")
         self.store_domain = (
