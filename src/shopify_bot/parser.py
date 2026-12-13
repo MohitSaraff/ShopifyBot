@@ -17,6 +17,7 @@ USAGE_HELP = (
 _UPDATE_PREFIX_RE = re.compile(r"^update\s+(\S+)$", re.IGNORECASE)
 _CURRENCY_RE = re.compile(r"^(?:[$€£₹]|USD|EUR|GBP|INR)\s*", re.IGNORECASE)
 _US_THOUSANDS_RE = re.compile(r"^\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+_IN_THOUSANDS_RE = re.compile(r"^\d{1,2}(?:,\d{2})+,\d{3}(?:\.\d+)?$")
 _EU_THOUSANDS_RE = re.compile(r"^\d{1,3}(?:\.\d{3})+,\d{1,2}$")
 _DECIMAL_COMMA_RE = re.compile(r"^\d+,\d{1,2}$")
 
@@ -42,7 +43,7 @@ def _parse_price(raw_price: str) -> str:
         raise ParseError("Price is missing. Use a number like 49.99.")
 
     if "," in cleaned and "." in cleaned:
-        if _US_THOUSANDS_RE.match(cleaned):
+        if _US_THOUSANDS_RE.match(cleaned) or _IN_THOUSANDS_RE.match(cleaned):
             normalized = cleaned.replace(",", "")
         elif _EU_THOUSANDS_RE.match(cleaned):
             normalized = cleaned.replace(".", "").replace(",", ".")
@@ -51,7 +52,7 @@ def _parse_price(raw_price: str) -> str:
     elif "," in cleaned:
         if _DECIMAL_COMMA_RE.match(cleaned):
             normalized = cleaned.replace(",", ".")
-        elif _US_THOUSANDS_RE.match(cleaned):
+        elif _US_THOUSANDS_RE.match(cleaned) or _IN_THOUSANDS_RE.match(cleaned):
             normalized = cleaned.replace(",", "")
         else:
             raise ParseError(f"Invalid price '{raw_price.strip()}'. Use a number like 49.99.")

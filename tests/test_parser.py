@@ -32,6 +32,8 @@ def test_parse_create_currency_symbol_and_pipe_in_description() -> None:
         ("€1.250,99", "1250.99"),
         ("1,250", "1250.00"),
         ("$1,250.50", "1250.50"),
+        ("₹1,25,000", "125000.00"),
+        ("INR 12,34,567.50", "1234567.50"),
     ],
 )
 def test_parse_price_formats(raw_price: str, expected: str) -> None:
