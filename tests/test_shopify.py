@@ -74,7 +74,23 @@ async def test_create_product_success() -> None:
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_update_product_success() -> None:
+async def test_update_product_preserves_existing_variant_ids() -> None:
+    respx.get("https://demo-store.myshopify.com/admin/api/2024-10/products/987654321.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "product": {
+                    "id": 987654321,
+                    "title": "Blue Linen Shirt",
+                    "handle": "blue-linen-shirt",
+                    "variants": [
+                        {"id": 111, "title": "Small", "price": "49.99"},
+                        {"id": 222, "title": "Large", "price": "49.99"},
+                    ],
+                }
+            },
+        )
+    )
     route = respx.put(
         "https://demo-store.myshopify.com/admin/api/2024-10/products/987654321.json"
     ).mock(
@@ -106,6 +122,10 @@ async def test_update_product_success() -> None:
     assert route.called
     body = json.loads(route.calls.last.request.content)
     assert body["product"]["id"] == 987654321
+    assert body["product"]["variants"] == [
+        {"id": 111, "price": "39.99"},
+        {"id": 222, "price": "39.99"},
+    ]
     assert "images" not in body["product"]
     assert product.title == "Blue Linen Shirt v2"
 

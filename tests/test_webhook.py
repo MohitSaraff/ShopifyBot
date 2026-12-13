@@ -148,6 +148,19 @@ def test_end_to_end_create_product_from_image_caption() -> None:
 
 @respx.mock
 def test_end_to_end_update_product_text_only() -> None:
+    respx.get("https://demo-store.myshopify.com/admin/api/2024-10/products/555001.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "product": {
+                    "id": 555001,
+                    "title": "Blue Linen Shirt",
+                    "handle": "blue-linen-shirt",
+                    "variants": [{"id": 9001, "price": "49.99"}],
+                }
+            },
+        )
+    )
     shopify_route = respx.put(
         "https://demo-store.myshopify.com/admin/api/2024-10/products/555001.json"
     ).mock(

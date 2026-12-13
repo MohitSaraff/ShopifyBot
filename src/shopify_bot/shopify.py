@@ -82,6 +82,26 @@ class ShopifyClient:
             raw=product,
         )
 
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        url = f"{self._base_url}{path}"
+        if self._http_client is not None:
+            return await self._http_client.request(method, url, json=json, headers=self._headers)
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            return await client.request(method, url, json=json, headers=self._headers)
+
+    async def get_product(self, product_id: int) -> ShopifyProduct:
+        """Fetch an existing product via GET /admin/api/{version}/products/{product_id}.json."""
+        resp = await self._request("GET", f"/products/{product_id}.json")
+        if resp.is_error:
+            raise ShopifyError(f"Shopify get_product failed ({resp.status_code}): {resp.text}")
+        return self._to_product(resp.json())
+
     async def create_product(
         self,
         *,
@@ -99,17 +119,7 @@ class ShopifyClient:
         if images:
             product_payload["images"] = images
 
-        url = f"{self._base_url}/products.json"
-        if self._http_client is not None:
-            resp = await self._http_client.post(
-                url, json={"product": product_payload}, headers=self._headers
-            )
-        else:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(
-                    url, json={"product": product_payload}, headers=self._headers
-                )
-
+        resp = await self._request("POST", "/products.json", json={"product": product_payload})
         if resp.is_error:
             raise ShopifyError(f"Shopify create_product failed ({resp.status_code}): {resp.text}")
         return self._to_product(resp.json())
@@ -123,27 +133,35 @@ class ShopifyClient:
         variants: list[dict[str, Any]],
         images: list[dict[str, Any]] | None = None,
     ) -> ShopifyProduct:
-        """Update a product via PUT /admin/api/{version}/products/{product_id}.json."""
+        """Update a product via PUT /admin/api/{version}/products/{product_id}.json.
+
+        When ``variants`` lacks variant IDs, fetches existing variants first and preserves
+        their IDs so Shopify updates them in-place instead of deleting existing variants.
+        """
+        resolved_variants = variants
+        if variants and all("id" not in v for v in variants):
+            existing = await self.get_product(product_id)
+            existing_variants = existing.raw.get("variants") or []
+            if existing_variants:
+                new_price = variants[0].get("price")
+                resolved_variants = [
+                    {"id": v["id"], **({"price": new_price} if new_price is not None else {})}
+                    for v in existing_variants
+                    if "id" in v
+                ]
+
         product_payload: dict[str, Any] = {
             "id": product_id,
             "title": title,
             "body_html": body_html,
-            "variants": variants,
+            "variants": resolved_variants,
         }
         if images:
             product_payload["images"] = images
 
-        url = f"{self._base_url}/products/{product_id}.json"
-        if self._http_client is not None:
-            resp = await self._http_client.put(
-                url, json={"product": product_payload}, headers=self._headers
-            )
-        else:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.put(
-                    url, json={"product": product_payload}, headers=self._headers
-                )
-
+        resp = await self._request(
+            "PUT", f"/products/{product_id}.json", json={"product": product_payload}
+        )
         if resp.is_error:
             raise ShopifyError(f"Shopify update_product failed ({resp.status_code}): {resp.text}")
         return self._to_product(resp.json())
