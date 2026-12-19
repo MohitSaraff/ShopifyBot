@@ -5,6 +5,7 @@ from __future__ import annotations
 import secrets
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
@@ -87,6 +88,40 @@ pairing_rate_limits_table = Table(
     Column("failed_count", Integer, nullable=False, default=0),
     Column("window_started_at", Float, nullable=False),
 )
+
+shop_plans_table = Table(
+    "shop_plans",
+    metadata,
+    Column(
+        "shop_domain",
+        String(255),
+        ForeignKey("shops.shop_domain", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("plan", String(32), nullable=False, default="free"),
+    Column("monthly_limit", Integer, nullable=True),
+    Column("updated_at", Float, nullable=False),
+)
+
+monthly_usage_table = Table(
+    "monthly_usage",
+    metadata,
+    Column(
+        "shop_domain",
+        String(255),
+        ForeignKey("shops.shop_domain", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("year_month", String(7), primary_key=True),
+    Column("actions_count", Integer, nullable=False, default=0),
+    Column("updated_at", Float, nullable=False),
+)
+
+
+def current_year_month() -> str:
+    """Return the current UTC YYYY-MM bucket for monthly usage counters."""
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
 
 _MAX_PAIRING_FAILURES = 5
 _PAIRING_RATE_WINDOW_SECONDS = 900.0
@@ -459,3 +494,165 @@ class MerchantStore:
             conn.execute(
                 delete(pairing_codes_table).where(pairing_codes_table.c.shop_domain == shop)
             )
+
+    def list_shop_owner_phones(self, shop_domain: str) -> list[str]:
+        """List WhatsApp phone numbers with the 'owner' role for a Shopify store."""
+        shop = normalize_domain(shop_domain)
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                select(phone_links_table.c.phone)
+                .where(
+                    phone_links_table.c.shop_domain == shop,
+                    phone_links_table.c.role == "owner",
+                )
+                .order_by(phone_links_table.c.linked_at.asc())
+            ).all()
+            return [str(r.phone) for r in rows]
+
+    def remove_staff_phone(self, shop_domain: str, target_phone: str) -> tuple[bool, str]:
+        """Remove a linked 'staff' phone from a store (refuses to remove owners or other shops)."""
+        shop = normalize_domain(shop_domain)
+        normalized = normalize_phone(target_phone)
+        if not normalized:
+            return False, "Please provide a valid phone number (with country code)."
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                select(phone_links_table.c.shop_domain, phone_links_table.c.role).where(
+                    phone_links_table.c.phone == normalized
+                )
+            ).first()
+            if row is None or str(row.shop_domain) != shop:
+                return False, f"Phone {normalized} is not linked to {shop}."
+            if str(row.role) == "owner":
+                return False, "Cannot remove a store owner via REMOVE STAFF."
+            conn.execute(
+                delete(phone_links_table).where(
+                    phone_links_table.c.phone == normalized,
+                    phone_links_table.c.shop_domain == shop,
+                    phone_links_table.c.role != "owner",
+                )
+            )
+            return True, f"Removed staff member {normalized} from {shop}."
+
+    def get_shop_plan(self, shop_domain: str) -> tuple[str, int | None]:
+        """Return (plan_name, custom_monthly_limit) for a store (defaults to ('free', None))."""
+        shop = normalize_domain(shop_domain)
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                select(shop_plans_table.c.plan, shop_plans_table.c.monthly_limit).where(
+                    shop_plans_table.c.shop_domain == shop
+                )
+            ).first()
+            if row is None:
+                return "free", None
+            limit_val = int(row.monthly_limit) if row.monthly_limit is not None else None
+            return str(row.plan), limit_val
+
+    def set_shop_plan(
+        self,
+        shop_domain: str,
+        plan: str,
+        *,
+        monthly_limit: int | None = None,
+    ) -> None:
+        """Upsert a store's subscription plan ('free' or 'pro') and optional custom limit."""
+        shop = normalize_domain(shop_domain)
+        cleaned_plan = plan.strip().lower() or "free"
+        now = time.time()
+        with self.engine.begin() as conn:
+            existing = conn.execute(
+                select(shop_plans_table.c.shop_domain).where(shop_plans_table.c.shop_domain == shop)
+            ).first()
+            if existing is not None:
+                conn.execute(
+                    update(shop_plans_table)
+                    .where(shop_plans_table.c.shop_domain == shop)
+                    .values(plan=cleaned_plan, monthly_limit=monthly_limit, updated_at=now)
+                )
+            else:
+                conn.execute(
+                    insert(shop_plans_table).values(
+                        shop_domain=shop,
+                        plan=cleaned_plan,
+                        monthly_limit=monthly_limit,
+                        updated_at=now,
+                    )
+                )
+
+    def get_monthly_usage(self, shop_domain: str, *, year_month: str | None = None) -> int:
+        """Return the number of catalog/inventory actions used by a store this month."""
+        shop = normalize_domain(shop_domain)
+        ym = year_month or current_year_month()
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                select(monthly_usage_table.c.actions_count).where(
+                    monthly_usage_table.c.shop_domain == shop,
+                    monthly_usage_table.c.year_month == ym,
+                )
+            ).first()
+            return int(row.actions_count) if row is not None else 0
+
+    def check_and_increment_usage(
+        self,
+        shop_domain: str,
+        *,
+        default_free_limit: int = 0,
+        year_month: str | None = None,
+    ) -> tuple[bool, int, int]:
+        """Atomically check monthly plan quota and increment usage if allowed.
+
+        Returns ``(allowed, current_count, effective_limit)`` where ``effective_limit == 0``
+        indicates unlimited usage (e.g. 'pro' plan or no free limit configured).
+        """
+        shop = normalize_domain(shop_domain)
+        ym = year_month or current_year_month()
+        now = time.time()
+        with self.engine.begin() as conn:
+            plan_row = conn.execute(
+                select(shop_plans_table.c.plan, shop_plans_table.c.monthly_limit).where(
+                    shop_plans_table.c.shop_domain == shop
+                )
+            ).first()
+            plan = str(plan_row.plan) if plan_row is not None else "free"
+            custom_limit = (
+                int(plan_row.monthly_limit)
+                if plan_row is not None and plan_row.monthly_limit is not None
+                else None
+            )
+            if custom_limit is not None:
+                effective_limit = custom_limit
+            elif plan == "pro":
+                effective_limit = 0
+            else:
+                effective_limit = max(0, int(default_free_limit))
+
+            usage_row = conn.execute(
+                select(monthly_usage_table.c.actions_count).where(
+                    monthly_usage_table.c.shop_domain == shop,
+                    monthly_usage_table.c.year_month == ym,
+                )
+            ).first()
+            current = int(usage_row.actions_count) if usage_row is not None else 0
+            if effective_limit > 0 and current >= effective_limit:
+                return False, current, effective_limit
+
+            new_count = current + 1
+            if usage_row is not None:
+                conn.execute(
+                    update(monthly_usage_table)
+                    .where(
+                        monthly_usage_table.c.shop_domain == shop,
+                        monthly_usage_table.c.year_month == ym,
+                    )
+                    .values(actions_count=new_count, updated_at=now)
+                )
+            else:
+                conn.execute(
+                    insert(monthly_usage_table).values(
+                        shop_domain=shop,
+                        year_month=ym,
+                        actions_count=new_count,
+                        updated_at=now,
+                    )
+                )
+            return True, new_count, effective_limit

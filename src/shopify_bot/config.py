@@ -102,6 +102,11 @@ class Settings(BaseSettings):
     whatsapp_bot_number: str = ""
     token_encryption_key: str = ""
 
+    # Step 3: Proactive Shopify webhook alerts, multi-staff roles, and usage/plan limits
+    shopify_webhook_secret: str = ""
+    low_stock_threshold: int = 5
+    free_plan_monthly_limit: int = 0
+
     host: str = "0.0.0.0"
     port: int = 8000
 
@@ -132,6 +137,13 @@ class Settings(BaseSettings):
             raise ValueError("Value must be >= 1")
         return value
 
+    @field_validator("low_stock_threshold", "free_plan_monthly_limit")
+    @classmethod
+    def require_non_negative_int(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("Value must be >= 0")
+        return value
+
     @model_validator(mode="after")
     def build_merchant_map(self) -> "Settings":
         self.shopify_access_token = self.shopify_access_token.strip()
@@ -150,6 +162,9 @@ class Settings(BaseSettings):
         )
         self.whatsapp_bot_number = normalize_phone(self.whatsapp_bot_number)
         self.token_encryption_key = self.token_encryption_key.strip()
+        self.shopify_webhook_secret = (
+            self.shopify_webhook_secret.strip() or self.shopify_oauth_client_secret
+        )
         if bool(self.shopify_oauth_client_id) != bool(self.shopify_oauth_client_secret):
             raise ValueError(
                 "SHOPIFY_OAUTH_CLIENT_ID and SHOPIFY_OAUTH_CLIENT_SECRET must both be set together"

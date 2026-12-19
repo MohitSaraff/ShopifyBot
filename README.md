@@ -139,6 +139,9 @@ Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
 | `SHOPIFY_OAUTH_SCOPES` | No | Full catalog/inventory/shipping scopes | Comma-separated scopes requested during OAuth install |
 | `WHATSAPP_BOT_NUMBER` | No | `""` | Bot WhatsApp number (digits only) for 1-tap `wa.me` pairing button after OAuth |
 | `TOKEN_ENCRYPTION_KEY` | Recommended (OAuth) | `""` | Valid Fernet key (`Fernet.generate_key()`) to encrypt stored OAuth access tokens at rest |
+| `SHOPIFY_WEBHOOK_SECRET` | Optional (Alerts) | `SHOPIFY_OAUTH_CLIENT_SECRET` | Secret used to verify `X-Shopify-Hmac-Sha256` on `/webhooks/shopify/*` alert endpoints |
+| `LOW_STOCK_THRESHOLD` | No | `5` | Send a WhatsApp low-stock alert when inventory drops to or below this level (`0` disables) |
+| `FREE_PLAN_MONTHLY_LIMIT` | No | `0` | Monthly mutating action cap for `free` plan stores (`0` = unlimited; `pro` stores are unlimited) |
 | `HOST` | No | `0.0.0.0` | Server bind address |
 | `PORT` | No | `8000` | Server bind port |
 

@@ -67,3 +67,9 @@ services:
         sync: false
       - key: TOKEN_ENCRYPTION_KEY
         sync: false
+      - key: SHOPIFY_WEBHOOK_SECRET
+        sync: false
+      - key: LOW_STOCK_THRESHOLD
+        value: "5"
+      - key: FREE_PLAN_MONTHLY_LIMIT
+        value: "0"
