@@ -592,6 +592,27 @@ class MerchantStore:
             ).first()
             return int(row.actions_count) if row is not None else 0
 
+    def has_remaining_quota(
+        self,
+        shop_domain: str,
+        *,
+        default_free_limit: int = 0,
+        year_month: str | None = None,
+    ) -> tuple[bool, int, int]:
+        """Read-only check of whether a store is within its monthly plan quota."""
+        shop = normalize_domain(shop_domain)
+        ym = year_month or current_year_month()
+        plan, custom_limit = self.get_shop_plan(shop)
+        if custom_limit is not None:
+            effective_limit = custom_limit
+        elif plan == "pro":
+            effective_limit = 0
+        else:
+            effective_limit = max(0, int(default_free_limit))
+        current = self.get_monthly_usage(shop, year_month=ym)
+        allowed = effective_limit == 0 or current < effective_limit
+        return allowed, current, effective_limit
+
     def check_and_increment_usage(
         self,
         shop_domain: str,

@@ -425,6 +425,9 @@ async def _handle_interactive_reply(
     confirm_buffer: PendingConfirmationBuffer | None,
     *,
     sender_role: str = "owner",
+    shop_domain: str | None = None,
+    merchant_store: MerchantStore | None = None,
+    free_plan_monthly_limit: int = 0,
 ) -> None:
     interactive = message.get("interactive") or {}
     button_reply = interactive.get("button_reply") or {}
@@ -451,6 +454,19 @@ async def _handle_interactive_reply(
                 "Only a store owner can publish or archive products.",
             )
             return
+        if merchant_store is not None and shop_domain:
+            allowed, used_count, eff_limit = merchant_store.check_and_increment_usage(
+                shop_domain,
+                default_free_limit=free_plan_monthly_limit,
+            )
+            if not allowed:
+                await _safe_reply(
+                    whatsapp,
+                    sender,
+                    f"Monthly limit reached ({used_count}/{eff_limit} actions on your free plan "
+                    "this month). Upgrade to Pro for unlimited catalog & inventory actions.",
+                )
+                return
         try:
             updated = await shopify.set_product_status(pending.product_id, pending.status)
         except ShopifyError as exc:
@@ -496,6 +512,9 @@ async def _process_whatsapp_message_inner(
             message,
             confirm_buffer,
             sender_role=sender_role,
+            shop_domain=shop_domain,
+            merchant_store=merchant_store,
+            free_plan_monthly_limit=free_plan_monthly_limit,
         )
         return
 
@@ -651,21 +670,6 @@ async def _process_whatsapp_message_inner(
             command = command.model_copy(update={"status": "draft"})
             staff_draft_forced = True
 
-    # Enforce per-store monthly plan quota for mutating catalog/inventory actions
-    if command.action in _MUTATING_ACTIONS and merchant_store is not None and shop_domain:
-        allowed, used_count, eff_limit = merchant_store.check_and_increment_usage(
-            shop_domain,
-            default_free_limit=free_plan_monthly_limit,
-        )
-        if not allowed:
-            await _safe_reply(
-                whatsapp,
-                sender,
-                f"Monthly limit reached ({used_count}/{eff_limit} actions on your free plan "
-                "this month). Upgrade to Pro for unlimited catalog & inventory actions.",
-            )
-            return
-
     # Collect buffered photos only for new product creation; updates only use an image
     # explicitly attached to the update message itself so text edits never steal queued photos.
     media_ids: list[str] = []
@@ -684,6 +688,33 @@ async def _process_whatsapp_message_inner(
             f"Please attach a product photo when creating a new product.\n\n{usage_text}",
         )
         return
+
+    # Enforce per-store monthly plan quota for mutating catalog/inventory actions.
+    # Deferred archive confirmations only consume quota once confirmed by the owner.
+    is_deferred_archive = (
+        command.action == "set_status"
+        and command.status == "archived"
+        and confirm_buffer is not None
+    )
+    if command.action in _MUTATING_ACTIONS and merchant_store is not None and shop_domain:
+        if is_deferred_archive:
+            allowed, used_count, eff_limit = merchant_store.has_remaining_quota(
+                shop_domain,
+                default_free_limit=free_plan_monthly_limit,
+            )
+        else:
+            allowed, used_count, eff_limit = merchant_store.check_and_increment_usage(
+                shop_domain,
+                default_free_limit=free_plan_monthly_limit,
+            )
+        if not allowed:
+            await _safe_reply(
+                whatsapp,
+                sender,
+                f"Monthly limit reached ({used_count}/{eff_limit} actions on your free plan "
+                "this month). Upgrade to Pro for unlimited catalog & inventory actions.",
+            )
+            return
 
     images: list[dict[str, str]] | None = None
     if media_ids:
