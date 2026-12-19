@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextvars
 import hmac
 import json
 import logging
@@ -170,6 +171,74 @@ class PendingConfirmationBuffer:
         return action
 
 
+class ConversationHistoryBuffer:
+    """Bounded per-(sender, store) TTL buffer of recent chat turns for follow-up context."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: int = 1800,
+        max_messages: int = 6,
+        max_keys: int = 2000,
+    ) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._max_messages = max_messages
+        self._max_keys = max_keys
+        self._history: OrderedDict[tuple[str, str], tuple[list[dict[str, str]], float]] = (
+            OrderedDict()
+        )
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self._ttl_seconds
+        while self._history:
+            _, (_, ts) = next(iter(self._history.items()))
+            if ts > cutoff:
+                break
+            self._history.popitem(last=False)
+
+    def get(self, sender: str, store_key: str) -> list[dict[str, str]]:
+        now = time.monotonic()
+        self._prune(now)
+        key = (sender, store_key)
+        entry = self._history.get(key)
+        if entry is None:
+            return []
+        msgs, ts = entry
+        if ts < now - self._ttl_seconds:
+            self._history.pop(key, None)
+            return []
+        self._history.move_to_end(key)
+        return list(msgs)
+
+    def record(self, sender: str, store_key: str, user_text: str, assistant_text: str) -> None:
+        u = user_text.strip()
+        a = assistant_text.strip()
+        if not u or not a:
+            return
+        now = time.monotonic()
+        self._prune(now)
+        key = (sender, store_key)
+        existing = self._history.get(key)
+        msgs = list(existing[0]) if existing and existing[1] >= now - self._ttl_seconds else []
+        msgs.append({"role": "user", "content": u[:500]})
+        msgs.append({"role": "assistant", "content": a[:800]})
+        if len(msgs) > self._max_messages:
+            msgs = msgs[-self._max_messages :]
+        self._history[key] = (msgs, now)
+        self._history.move_to_end(key)
+        while len(self._history) > self._max_keys:
+            self._history.popitem(last=False)
+
+    def clear_sender(self, sender: str) -> None:
+        for key in [k for k in self._history if k[0] == sender]:
+            self._history.pop(key, None)
+
+
+_REPLY_SINK: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar(
+    "_REPLY_SINK", default=None
+)
+
+
 def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract incoming WhatsApp message objects from a Meta webhook payload."""
     messages: list[dict[str, Any]] = []
@@ -185,6 +254,9 @@ def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 async def _safe_reply(whatsapp: WhatsAppClient, to: str, body: str) -> None:
+    sink = _REPLY_SINK.get()
+    if sink is not None:
+        sink.append(body)
     try:
         await whatsapp.send_text_message(to=to, body=body)
     except Exception:
@@ -437,6 +509,8 @@ async def process_whatsapp_message(
     shop_domain: str | None = None,
     merchant_store: MerchantStore | None = None,
     free_plan_monthly_limit: int = 0,
+    history_buffer: ConversationHistoryBuffer | None = None,
+    low_stock_threshold: int = 5,
 ) -> None:
     """Handle one incoming WhatsApp message end-to-end without aborting batch siblings."""
     try:
@@ -454,6 +528,8 @@ async def process_whatsapp_message(
                     shop_domain=shop_domain,
                     merchant_store=merchant_store,
                     free_plan_monthly_limit=free_plan_monthly_limit,
+                    history_buffer=history_buffer,
+                    low_stock_threshold=low_stock_threshold,
                 )
             return
         await _process_whatsapp_message_inner(
@@ -468,6 +544,8 @@ async def process_whatsapp_message(
             shop_domain=shop_domain,
             merchant_store=merchant_store,
             free_plan_monthly_limit=free_plan_monthly_limit,
+            history_buffer=history_buffer,
+            low_stock_threshold=low_stock_threshold,
         )
     except Exception:
         logger.exception("Unhandled error while processing WhatsApp message %s", message.get("id"))
@@ -479,6 +557,7 @@ async def _parse_incoming_command(
     has_image: bool,
     llm_parser: OpenAICommandParser | None,
     image_data_urls: list[str] | None = None,
+    history: list[dict[str, str]] | None = None,
 ) -> SellerCommand:
     """Parse caption/text using deterministic pipe format first, then optional OpenAI parser."""
     if is_legacy_pipe_format(text):
@@ -488,6 +567,7 @@ async def _parse_incoming_command(
             text or "",
             has_image=has_image,
             image_data_urls=image_data_urls,
+            history=history,
         )
     return command_from_structured(parse_product_caption(text))
 
@@ -574,10 +654,13 @@ async def _process_whatsapp_message_inner(
     shop_domain: str | None = None,
     merchant_store: MerchantStore | None = None,
     free_plan_monthly_limit: int = 0,
+    history_buffer: ConversationHistoryBuffer | None = None,
+    low_stock_threshold: int = 5,
 ) -> None:
     sender = str(message["from"])
     msg_type = message.get("type")
     usage_text = NATURAL_USAGE_HELP if llm_parser is not None else USAGE_HELP
+    store_key = (shop_domain or getattr(shopify, "store_domain", "") or "").strip().lower()
 
     if msg_type == "interactive":
         await _handle_interactive_reply(
@@ -668,18 +751,21 @@ async def _process_whatsapp_message_inner(
         except Exception as exc:
             logger.warning("Could not prefetch image for vision parsing: %s", exc)
 
+    chat_history = history_buffer.get(sender, store_key) if history_buffer is not None else None
+
     try:
         command = await _parse_incoming_command(
             raw_text,
             has_image=has_any_image,
             llm_parser=llm_parser,
             image_data_urls=vision_urls,
+            history=chat_history,
         )
         # If seller sent buffered photo(s) earlier and now sent minimal details (e.g. just a price
         # or title + price), inspect the buffered photo(s) with Vision to infer missing details.
         needs_vision_inference = bool(
             command.clarification
-            or command.action == "help"
+            or command.action in ("help", "chat")
             or (
                 command.action == "create"
                 and (not command.title or not command.description or not command.product_type)
@@ -708,6 +794,7 @@ async def _process_whatsapp_message_inner(
                     has_image=True,
                     llm_parser=llm_parser,
                     image_data_urls=buf_urls,
+                    history=chat_history,
                 )
     except ParseError as exc:
         await _safe_reply(whatsapp, sender, str(exc))
@@ -721,12 +808,25 @@ async def _process_whatsapp_message_inner(
         )
         return
 
+    def _record_turn(reply_text: str) -> None:
+        if history_buffer is not None and raw_text:
+            history_buffer.record(sender, store_key, raw_text, reply_text)
+
     if command.clarification:
         await _safe_reply(whatsapp, sender, command.clarification)
+        _record_turn(command.clarification)
+        return
+
+    if command.action == "chat":
+        reply_body = (command.reply or "").strip() or usage_text
+        await _safe_reply(whatsapp, sender, reply_body)
+        _record_turn(reply_body)
         return
 
     if command.action == "help":
-        await _safe_reply(whatsapp, sender, usage_text)
+        reply_body = (command.reply or "").strip() or usage_text
+        await _safe_reply(whatsapp, sender, reply_body)
+        _record_turn(reply_body)
         return
 
     # Enforce multi-staff role permissions (staff can manage stock & create drafts only;
@@ -807,6 +907,8 @@ async def _process_whatsapp_message_inner(
             )
             return
 
+    reply_sink: list[str] = []
+    sink_token = _REPLY_SINK.set(reply_sink)
     try:
         if command.action == "create":
             await _handle_create(
@@ -838,6 +940,14 @@ async def _process_whatsapp_message_inner(
             await _handle_inventory_change(whatsapp, shopify, sender, command, mode="adjust")
         elif command.action == "get_inventory":
             await _handle_get_inventory(whatsapp, shopify, sender, command)
+        elif command.action == "list_products":
+            await _handle_list_products(
+                whatsapp,
+                shopify,
+                sender,
+                command,
+                low_stock_threshold=low_stock_threshold,
+            )
         elif command.action == "set_status":
             await _handle_set_status(
                 whatsapp,
@@ -847,6 +957,8 @@ async def _process_whatsapp_message_inner(
                 confirm_buffer=confirm_buffer,
                 auto_publish_online_store=auto_publish_online_store,
             )
+        if reply_sink:
+            _record_turn(reply_sink[-1])
     except ShopifyError as exc:
         logger.error("Shopify API error: %s", exc)
         await _safe_reply(whatsapp, sender, f"Could not save product to Shopify: {exc}")
@@ -857,6 +969,8 @@ async def _process_whatsapp_message_inner(
             sender,
             "An unexpected error occurred while saving your product. Please try again.",
         )
+    finally:
+        _REPLY_SINK.reset(sink_token)
 
 
 async def _handle_create(
@@ -1245,6 +1359,67 @@ async def _handle_get_inventory(
     await _safe_reply(whatsapp, sender, "\n".join(lines))
 
 
+async def _handle_list_products(
+    whatsapp: WhatsAppClient,
+    shopify: ShopifyClient,
+    sender: str,
+    command: SellerCommand,
+    *,
+    low_stock_threshold: int = 5,
+) -> None:
+    products = await shopify.search_products("", limit=25)
+    if not products:
+        await _safe_reply(
+            whatsapp,
+            sender,
+            "Your Shopify catalog doesn't have any products yet. "
+            "Send a product photo + price to add your first item!",
+        )
+        return
+
+    if command.low_stock_only:
+        low_lines: list[str] = []
+        for p in products:
+            for v in p.raw.get("variants") or []:
+                qty = v.get("inventory_quantity")
+                if qty is not None and int(qty) <= low_stock_threshold:
+                    v_title = v.get("title") or "Default"
+                    label = p.title if v_title == "Default Title" else f"{p.title} ({v_title})"
+                    low_lines.append(f"• {label}: {qty} left")
+        if not low_lines:
+            await _safe_reply(
+                whatsapp,
+                sender,
+                f"All checked products are well stocked (above {low_stock_threshold} units).",
+            )
+            return
+        header = f"Low-stock items (<= {low_stock_threshold} left):"
+        await _safe_reply(whatsapp, sender, "\n".join([header, *low_lines[:30]]))
+        return
+
+    lines = [f"Your Shopify products ({len(products)} shown):"]
+    for p in products[:20]:
+        variants = p.raw.get("variants") or []
+        status = p.raw.get("status") or "active"
+        prices = [str(v.get("price")) for v in variants if v.get("price") is not None]
+        price_str = f"Price: {prices[0]}" if prices else ""
+        if len(variants) == 1 and (variants[0].get("title") or "") in ("", "Default Title"):
+            qty = variants[0].get("inventory_quantity")
+            stock_str = f"Stock: {qty}" if qty is not None else "Stock: untracked"
+        else:
+            parts = []
+            for v in variants[:5]:
+                vt = v.get("title") or "Default"
+                vq = v.get("inventory_quantity")
+                parts.append(f"{vt}:{vq if vq is not None else '?'}")
+            if len(variants) > 5:
+                parts.append(f"+{len(variants) - 5} more")
+            stock_str = ", ".join(parts)
+        details = " | ".join(part for part in (price_str, stock_str, status) if part)
+        lines.append(f"• {p.title} (ID: {p.id}) — {details}")
+    await _safe_reply(whatsapp, sender, "\n".join(lines))
+
+
 async def _handle_set_status(
     whatsapp: WhatsAppClient,
     shopify: ShopifyClient,
@@ -1427,6 +1602,7 @@ def create_app(
     upload_semaphore: asyncio.Semaphore | None = None
     pending_images: PendingImageBuffer | None = None
     pending_confirmations = PendingConfirmationBuffer()
+    conversation_history = ConversationHistoryBuffer()
 
     def _get_merchant_store(cfg: Settings) -> MerchantStore | None:
         nonlocal cached_store
@@ -1647,6 +1823,7 @@ def create_app(
                 linked_now = store.redeem_pairing_code(link_match.group(1), sender)
                 if linked_now is not None:
                     img_buf.pop_all(sender)
+                    conversation_history.clear_sender(sender)
                 pairing_replies.append((sender, linked_now))
                 continue
 
@@ -1734,6 +1911,8 @@ def create_app(
                     shop_domain=db_shop_domain,
                     merchant_store=store,
                     free_plan_monthly_limit=cfg.free_plan_monthly_limit,
+                    history_buffer=conversation_history,
+                    low_stock_threshold=cfg.low_stock_threshold,
                 )
 
         result: dict[str, Any] = {"status": "ok", "queued": total_queued}

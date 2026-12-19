@@ -1012,3 +1012,147 @@ async def test_resolve_product_fuzzy_safety_edges() -> None:
     assert product is None
     assert err is not None
     assert "Did you mean 'Royal Purple Silk Jacket'" in err
+
+
+@respx.mock
+def test_conversational_chat_memory_and_list_products() -> None:
+    openai_route = respx.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            _openai_json_response(
+                {
+                    "action": "chat",
+                    "reply": (
+                        "Hi! I'm your Shopify assistant. Send photos to add products, "
+                        "check or update stock, edit prices, or ask for low-stock alerts."
+                    ),
+                }
+            ),
+            _openai_json_response({"action": "list_products", "low_stock_only": False}),
+            _openai_json_response({"action": "list_products", "low_stock_only": True}),
+        ]
+    )
+    respx.post("https://demo-store.myshopify.com/admin/api/2024-10/graphql.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "products": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "legacyResourceId": "101",
+                                    "title": "Royal Purple Cotton Kurta",
+                                    "handle": "royal-purple-cotton-kurta",
+                                    "status": "ACTIVE",
+                                    "variants": {
+                                        "edges": [
+                                            {
+                                                "node": {
+                                                    "legacyResourceId": "1001",
+                                                    "title": "M",
+                                                    "price": "2999.00",
+                                                    "compareAtPrice": "3999.00",
+                                                    "sku": "KURTA-M",
+                                                    "inventoryQuantity": 3,
+                                                    "inventoryItem": {"legacyResourceId": "9001"},
+                                                }
+                                            },
+                                            {
+                                                "node": {
+                                                    "legacyResourceId": "1002",
+                                                    "title": "L",
+                                                    "price": "2999.00",
+                                                    "compareAtPrice": "3999.00",
+                                                    "sku": "KURTA-L",
+                                                    "inventoryQuantity": 12,
+                                                    "inventoryItem": {"legacyResourceId": "9002"},
+                                                }
+                                            },
+                                        ]
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                }
+            },
+        )
+    )
+    reply_route = respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.reply"}]})
+    )
+
+    client = TestClient(create_app(settings=_make_llm_settings()))
+
+    # 1. Conversational "what can you do?" reply
+    r1 = _post_signed(
+        client,
+        _msg_payload(
+            {
+                "from": "15551234567",
+                "id": "chat-1",
+                "type": "text",
+                "text": {"body": "Hi, what can you do?"},
+            }
+        ),
+    )
+    assert r1.status_code == 200
+    body1 = json.loads(reply_route.calls[-1].request.content)["text"]["body"]
+    assert "Shopify assistant" in body1
+
+    # 2. Follow-up "show all my products" receives previous chat turn in OpenAI history
+    r2 = _post_signed(
+        client,
+        _msg_payload(
+            {
+                "from": "15551234567",
+                "id": "chat-2",
+                "type": "text",
+                "text": {"body": "Show all my products"},
+            }
+        ),
+    )
+    assert r2.status_code == 200
+    second_openai_msgs = json.loads(openai_route.calls[1].request.content)["messages"]
+    assert any(
+        m["role"] == "user" and "what can you do?" in m["content"] for m in second_openai_msgs
+    )
+    assert any(
+        m["role"] == "assistant" and "Shopify assistant" in m["content"] for m in second_openai_msgs
+    )
+    body2 = json.loads(reply_route.calls[-1].request.content)["text"]["body"]
+    assert "Royal Purple Cotton Kurta" in body2
+    assert "M:3" in body2
+
+    # 3. Low-stock Q&A lists only variants <= threshold (5)
+    r3 = _post_signed(
+        client,
+        _msg_payload(
+            {
+                "from": "15551234567",
+                "id": "chat-3",
+                "type": "text",
+                "text": {"body": "Which items are low on stock?"},
+            }
+        ),
+    )
+    assert r3.status_code == 200
+    body3 = json.loads(reply_route.calls[-1].request.content)["text"]["body"]
+    assert "Royal Purple Cotton Kurta (M): 3 left" in body3
+    assert "(L)" not in body3
+
+
+def test_conversation_history_buffer_store_isolation_and_clear() -> None:
+    from shopify_bot.app import ConversationHistoryBuffer
+
+    buf = ConversationHistoryBuffer(max_messages=4)
+    buf.record("1555", "store-a.myshopify.com", "hi", "hello from A")
+    buf.record("1555", "store-b.myshopify.com", "stock?", "10 left in B")
+
+    assert len(buf.get("1555", "store-a.myshopify.com")) == 2
+    assert "hello from A" in buf.get("1555", "store-a.myshopify.com")[1]["content"]
+    assert "10 left in B" in buf.get("1555", "store-b.myshopify.com")[1]["content"]
+
+    buf.clear_sender("1555")
+    assert buf.get("1555", "store-a.myshopify.com") == []
+    assert buf.get("1555", "store-b.myshopify.com") == []
