@@ -276,7 +276,7 @@ class ShopifyClient:
                 title
                 handle
                 status
-                variants(first: 50) {
+                variants(first: 100) {
                   edges {
                     node {
                       legacyResourceId

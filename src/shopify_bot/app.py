@@ -648,8 +648,11 @@ async def _handle_update(
 
     matched_profile: str | None = None
     if command.shipping_profile:
-        updated_variants = product.raw.get("variants") or []
-        variant_ids = [int(v["id"]) for v in updated_variants if v.get("id")]
+        if matched_variant_id is not None:
+            variant_ids = [matched_variant_id]
+        else:
+            updated_variants = product.raw.get("variants") or []
+            variant_ids = [int(v["id"]) for v in updated_variants if v.get("id")]
         try:
             matched_profile, available_profiles = await shopify.assign_shipping_profile(
                 variant_ids, command.shipping_profile
