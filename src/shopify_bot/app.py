@@ -1430,21 +1430,64 @@ def create_app(
         if shopify_client is not None:
             return shopify_client
 
-        cache_key = (
-            merchant.store_domain,
-            merchant.access_token,
-            merchant.client_id,
-            merchant.client_secret,
-            merchant.api_version,
-        )
-        client = cached_shopify_clients.get(cache_key)
+        client_id = merchant.client_id
+        client_secret = merchant.client_secret
+        on_token_refreshed = None
+        if merchant.refresh_token and not client_id:
+            cfg = _get_settings()
+            if cfg.oauth_enabled:
+                client_id = cfg.shopify_oauth_client_id
+                client_secret = cfg.shopify_oauth_client_secret
+                store = _get_merchant_store(cfg)
+                if store is not None:
+                    domain_for_cb = merchant.store_domain
+
+                    def _persist_tokens(
+                        new_access: str, new_refresh: str, new_expires_at: float | None
+                    ) -> None:
+                        store.update_shop_tokens(
+                            domain_for_cb,
+                            access_token=new_access,
+                            refresh_token=new_refresh,
+                            access_token_expires_at=new_expires_at,
+                        )
+
+                    on_token_refreshed = _persist_tokens
+
+        if merchant.refresh_token and client_id and client_secret:
+            cache_key = (
+                merchant.store_domain,
+                "oauth_refresh",
+                client_id,
+                client_secret,
+                merchant.api_version,
+            )
+            client = cached_shopify_clients.get(cache_key)
+            if client is not None and (
+                client.access_token != merchant.access_token
+                or client.refresh_token != merchant.refresh_token
+            ):
+                client = None
+        else:
+            cache_key = (
+                merchant.store_domain,
+                merchant.access_token,
+                client_id,
+                client_secret,
+                merchant.api_version,
+            )
+            client = cached_shopify_clients.get(cache_key)
+
         if client is None:
             client = ShopifyClient(
                 store_domain=merchant.store_domain,
                 access_token=merchant.access_token,
-                client_id=merchant.client_id,
-                client_secret=merchant.client_secret,
+                refresh_token=merchant.refresh_token,
+                access_token_expires_at=merchant.access_token_expires_at,
+                client_id=client_id,
+                client_secret=client_secret,
                 api_version=merchant.api_version,
+                on_token_refreshed=on_token_refreshed,
             )
             cached_shopify_clients[cache_key] = client
         return client

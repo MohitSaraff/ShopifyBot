@@ -450,3 +450,154 @@ def test_batched_link_and_upload_hits_new_store_and_clears_prior_photo_buffer() 
     sent_body = json.loads(store_b_create.calls.last.request.content)
     # Only the new store-b photo is attached; buffered store-a photo was cleared on re-link
     assert len(sent_body["product"]["images"]) == 1
+
+
+@respx.mock
+def test_oauth_callback_requests_expiring_token_and_auto_refreshes(tmp_path) -> None:
+    import time
+
+    from shopify_bot.shopify import ShopifyClient
+
+    db_url = f"sqlite:///{tmp_path / 'expiring.db'}"
+    fernet_key = Fernet.generate_key().decode()
+    cfg = _make_oauth_settings(database_url=db_url, token_encryption_key=fernet_key)
+    app = create_app(settings=cfg)
+    client = TestClient(app)
+
+    start_resp = client.get(
+        "/auth/shopify/start",
+        params={"shop": "expiring-store.myshopify.com"},
+        follow_redirects=False,
+    )
+    assert start_resp.status_code == 302
+    state = parse_qs(urlparse(start_resp.headers["location"]).query)["state"][0]
+
+    token_route = respx.post("https://expiring-store.myshopify.com/admin/oauth/access_token").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "access_token": "shpat_initial_expiring",
+                "expires_in": 3600,
+                "refresh_token": "shprt_initial_refresh",
+                "refresh_token_expires_in": 7776000,
+                "scope": "write_products,read_products",
+            },
+        )
+    )
+    cb_params = {
+        "code": "auth-code-exp",
+        "shop": "expiring-store.myshopify.com",
+        "state": state,
+    }
+    cb_params["hmac"] = _sign_shopify_oauth(cb_params, "oauth-client-secret")
+    cb_resp = client.get("/auth/shopify/callback", params=cb_params)
+    assert cb_resp.status_code == 200
+    assert token_route.call_count == 1
+    sent_payload = json.loads(token_route.calls.last.request.content)
+    assert sent_payload["expiring"] == 1
+
+    # Verify refresh_token is encrypted at rest and decrypted on lookup
+    store = MerchantStore(db_url, encryption_key=fernet_key)
+    code = store.create_pairing_code("expiring-store.myshopify.com", role="owner")
+    linked = store.redeem_pairing_code(code, "+919988776655")
+    assert linked is not None
+    assert linked.merchant.access_token == "shpat_initial_expiring"
+    assert linked.merchant.refresh_token == "shprt_initial_refresh"
+    assert linked.merchant.access_token_expires_at is not None
+
+    with store.engine.connect() as conn:
+        raw_row = conn.execute(
+            shops_table.select().where(shops_table.c.shop_domain == "expiring-store.myshopify.com")
+        ).first()
+        assert raw_row is not None
+        assert str(raw_row.refresh_token).startswith("enc:")
+        assert "shprt_initial_refresh" not in str(raw_row.refresh_token)
+
+    # Simulate an expired offline access token -> ShopifyClient refreshes & persists rotated tokens
+    refresh_route = respx.post(
+        "https://expiring-store.myshopify.com/admin/oauth/access_token"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "access_token": "shpat_rotated_access",
+                "expires_in": 3600,
+                "refresh_token": "shprt_rotated_refresh",
+                "refresh_token_expires_in": 7776000,
+            },
+        )
+    )
+    gql_route = respx.post(
+        "https://expiring-store.myshopify.com/admin/api/2024-10/graphql.json"
+    ).mock(return_value=httpx.Response(200, json={"data": {"shop": {"name": "Expiring Store"}}}))
+
+    import asyncio
+
+    async def _run() -> dict:
+        async with httpx.AsyncClient() as http_client:
+            shopify_client = ShopifyClient(
+                store_domain="expiring-store.myshopify.com",
+                access_token="shpat_initial_expiring",
+                refresh_token="shprt_initial_refresh",
+                access_token_expires_at=time.time() - 10,
+                client_id="oauth-client-id",
+                client_secret="oauth-client-secret",
+                http_client=http_client,
+                on_token_refreshed=lambda a, r, exp: store.update_shop_tokens(
+                    "expiring-store.myshopify.com",
+                    access_token=a,
+                    refresh_token=r,
+                    access_token_expires_at=exp,
+                ),
+            )
+            return await shopify_client.graphql("{ shop { name } }")
+
+    data = asyncio.run(_run())
+    assert data["shop"]["name"] == "Expiring Store"
+    assert refresh_route.call_count == 2
+    assert "grant_type=refresh_token" in refresh_route.calls.last.request.content.decode()
+    assert (
+        "refresh_token=shprt_initial_refresh" in refresh_route.calls.last.request.content.decode()
+    )
+    assert gql_route.calls.last.request.headers["X-Shopify-Access-Token"] == "shpat_rotated_access"
+
+    reloaded = store.get_merchant_by_phone("919988776655")
+    assert reloaded is not None
+    assert reloaded.merchant.access_token == "shpat_rotated_access"
+    assert reloaded.merchant.refresh_token == "shprt_rotated_refresh"
+
+
+def test_merchant_store_migrates_legacy_shops_table(tmp_path) -> None:
+    from sqlalchemy import create_engine, inspect, text
+
+    db_url = f"sqlite:///{tmp_path / 'legacy.db'}"
+    engine = create_engine(db_url)
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE shops ("
+                "shop_domain VARCHAR(255) PRIMARY KEY, "
+                "access_token TEXT NOT NULL, "
+                "scopes TEXT NOT NULL, "
+                "api_version VARCHAR(32) NOT NULL, "
+                "created_at FLOAT NOT NULL, "
+                "updated_at FLOAT NOT NULL)"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO shops VALUES "
+                "('legacy.myshopify.com', 'shpat_old', 'write_products', '2024-10', 1.0, 1.0)"
+            )
+        )
+    engine.dispose()
+
+    store = MerchantStore(db_url)
+    cols = {c["name"] for c in inspect(store.engine).get_columns("shops")}
+    assert "refresh_token" in cols
+    assert "access_token_expires_at" in cols
+    code = store.create_pairing_code("legacy.myshopify.com", role="owner")
+    linked = store.redeem_pairing_code(code, "919900001111")
+    assert linked is not None
+    assert linked.merchant.access_token == "shpat_old"
+    assert linked.merchant.refresh_token == ""

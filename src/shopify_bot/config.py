@@ -27,6 +27,8 @@ class MerchantConfig(BaseModel):
 
     store_domain: str
     access_token: str = ""
+    refresh_token: str = ""
+    access_token_expires_at: float | None = None
     client_id: str = ""
     client_secret: str = ""
     api_version: str = "2024-10"
@@ -42,6 +44,7 @@ class MerchantConfig(BaseModel):
     @model_validator(mode="after")
     def require_credentials(self) -> "MerchantConfig":
         self.access_token = self.access_token.strip()
+        self.refresh_token = self.refresh_token.strip()
         self.client_id = self.client_id.strip()
         self.client_secret = self.client_secret.strip()
         has_token = bool(self.access_token)

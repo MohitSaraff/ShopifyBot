@@ -5,6 +5,7 @@ import base64
 import html
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -68,14 +69,18 @@ class ShopifyClient:
         *,
         store_domain: str,
         access_token: str = "",
+        refresh_token: str = "",
+        access_token_expires_at: float | None = None,
         client_id: str = "",
         client_secret: str = "",
         api_version: str = "2024-10",
         http_client: httpx.AsyncClient | None = None,
         max_retries: int = 3,
         base_retry_delay: float = 0.5,
+        on_token_refreshed: Callable[[str, str, float | None], None] | None = None,
     ) -> None:
         access_token = access_token.strip()
+        refresh_token = refresh_token.strip()
         client_id = client_id.strip()
         client_secret = client_secret.strip()
         if not access_token and not (client_id and client_secret):
@@ -89,6 +94,9 @@ class ShopifyClient:
             store_domain.removeprefix("https://").removeprefix("http://").rstrip("/")
         )
         self.access_token = access_token
+        self.refresh_token = refresh_token
+        self._access_token_expires_at = access_token_expires_at
+        self._on_token_refreshed = on_token_refreshed
         self.client_id = client_id
         self.client_secret = client_secret
         self.api_version = api_version
@@ -98,7 +106,14 @@ class ShopifyClient:
         self._base_retry_delay = base_retry_delay
         self._cached_token: str = ""
         self._token_expires_at: float = 0.0
+        self._token_lock = asyncio.Lock()
         self._primary_location_id: int | None = None
+
+    @property
+    def _can_refresh_token(self) -> bool:
+        return bool(
+            (self.refresh_token or not self.access_token) and self.client_id and self.client_secret
+        )
 
     def _compute_backoff(self, attempt: int, response: httpx.Response | None = None) -> float:
         if response is not None:
@@ -165,32 +180,103 @@ class ShopifyClient:
         raise ShopifyError(f"Shopify request failed: {last_exc}")
 
     async def _get_access_token(self, *, force_refresh: bool = False) -> str:
+        # Expiring offline OAuth token with refresh_token rotation
+        if self.refresh_token and self.client_id and self.client_secret:
+            if (
+                not force_refresh
+                and self.access_token
+                and (
+                    self._access_token_expires_at is None
+                    or time.time() < self._access_token_expires_at - 60
+                )
+            ):
+                return self.access_token
+
+            async with self._token_lock:
+                if (
+                    not force_refresh
+                    and self.access_token
+                    and (
+                        self._access_token_expires_at is None
+                        or time.time() < self._access_token_expires_at - 60
+                    )
+                ):
+                    return self.access_token
+
+                token_url = f"https://{self.store_domain}/admin/oauth/access_token"
+                form_data = {
+                    "grant_type": "refresh_token",
+                    "client_id": self.client_id,
+                    "client_secret": self.client_secret,
+                    "refresh_token": self.refresh_token,
+                }
+                headers = {"Content-Type": "application/x-www-form-urlencoded"}
+                resp = await self._send_with_retry(
+                    "POST", token_url, headers=headers, data=form_data
+                )
+                if resp.is_error:
+                    raise ShopifyError(
+                        f"Shopify OAuth token refresh failed ({resp.status_code}): {resp.text}"
+                    )
+                payload = resp.json()
+                new_token = str(payload.get("access_token") or "").strip()
+                if not new_token:
+                    raise ShopifyError(f"Shopify OAuth refresh missing 'access_token': {payload}")
+                new_refresh = str(payload.get("refresh_token") or "").strip() or self.refresh_token
+                raw_expires_in = payload.get("expires_in")
+                expires_at: float | None = None
+                if raw_expires_in is not None:
+                    try:
+                        expires_at = time.time() + float(raw_expires_in)
+                    except (TypeError, ValueError):
+                        expires_at = None
+
+                self.access_token = new_token
+                self.refresh_token = new_refresh
+                self._access_token_expires_at = expires_at
+                if self._on_token_refreshed is not None:
+                    try:
+                        self._on_token_refreshed(new_token, new_refresh, expires_at)
+                    except Exception:
+                        logger.exception(
+                            "Failed to persist refreshed Shopify tokens for %s", self.store_domain
+                        )
+                return self.access_token
+
         if self.access_token:
             return self.access_token
         if not force_refresh and self._cached_token and time.monotonic() < self._token_expires_at:
             return self._cached_token
 
-        token_url = f"https://{self.store_domain}/admin/oauth/access_token"
-        form_data = {
-            "grant_type": "client_credentials",
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-        }
-        headers = {"Content-Type": "application/x-www-form-urlencoded"}
-        resp = await self._send_with_retry("POST", token_url, headers=headers, data=form_data)
+        async with self._token_lock:
+            if (
+                not force_refresh
+                and self._cached_token
+                and time.monotonic() < self._token_expires_at
+            ):
+                return self._cached_token
 
-        if resp.is_error:
-            raise ShopifyError(
-                f"Shopify OAuth token exchange failed ({resp.status_code}): {resp.text}"
-            )
-        payload = resp.json()
-        token = payload.get("access_token")
-        if not token:
-            raise ShopifyError(f"Shopify OAuth response missing 'access_token': {payload}")
-        expires_in = int(payload.get("expires_in") or 3600)
-        self._cached_token = str(token)
-        self._token_expires_at = time.monotonic() + max(expires_in - 60, 0)
-        return self._cached_token
+            token_url = f"https://{self.store_domain}/admin/oauth/access_token"
+            form_data = {
+                "grant_type": "client_credentials",
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+            }
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
+            resp = await self._send_with_retry("POST", token_url, headers=headers, data=form_data)
+
+            if resp.is_error:
+                raise ShopifyError(
+                    f"Shopify OAuth token exchange failed ({resp.status_code}): {resp.text}"
+                )
+            payload = resp.json()
+            token = payload.get("access_token")
+            if not token:
+                raise ShopifyError(f"Shopify OAuth response missing 'access_token': {payload}")
+            expires_in = int(payload.get("expires_in") or 3600)
+            self._cached_token = str(token)
+            self._token_expires_at = time.monotonic() + max(expires_in - 60, 0)
+            return self._cached_token
 
     async def _get_headers(self, *, force_refresh: bool = False) -> dict[str, str]:
         token = await self._get_access_token(force_refresh=force_refresh)
@@ -231,7 +317,7 @@ class ShopifyClient:
             method, url, headers=headers, json=json, idempotent=idempotent
         )
         # If an OAuth token expired early, refresh once and retry
-        if resp.status_code == 401 and not self.access_token and self.client_id:
+        if resp.status_code == 401 and self._can_refresh_token:
             headers = await self._get_headers(force_refresh=True)
             resp = await self._send_with_retry(
                 method, url, headers=headers, json=json, idempotent=idempotent

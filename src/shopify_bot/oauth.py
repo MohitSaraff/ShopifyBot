@@ -7,6 +7,7 @@ import hmac
 import html
 import logging
 import re
+import time
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import quote, urlencode
@@ -361,6 +362,7 @@ def create_oauth_router(
             "client_id": cfg.shopify_oauth_client_id,
             "client_secret": cfg.shopify_oauth_client_secret,
             "code": code,
+            "expiring": 1,
         }
         try:
             if http_client is not None:
@@ -385,6 +387,14 @@ def create_oauth_router(
 
         data = resp.json()
         access_token = str(data.get("access_token") or "").strip()
+        refresh_token = str(data.get("refresh_token") or "").strip() or None
+        raw_expires_in = data.get("expires_in")
+        access_token_expires_at: float | None = None
+        if raw_expires_in is not None:
+            try:
+                access_token_expires_at = time.time() + float(raw_expires_in)
+            except (TypeError, ValueError):
+                access_token_expires_at = None
         granted_scopes = str(data.get("scope") or "").strip()
         if not access_token:
             raise HTTPException(
@@ -394,6 +404,8 @@ def create_oauth_router(
         store.upsert_shop(
             shop_domain,
             access_token,
+            refresh_token=refresh_token,
+            access_token_expires_at=access_token_expires_at,
             scopes=granted_scopes,
             api_version=cfg.shopify_api_version,
         )
