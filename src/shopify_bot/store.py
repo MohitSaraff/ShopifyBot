@@ -12,6 +12,7 @@ from sqlalchemy import (
     Column,
     Float,
     ForeignKey,
+    Integer,
     MetaData,
     String,
     Table,
@@ -78,6 +79,17 @@ pairing_codes_table = Table(
     Column("expires_at", Float, nullable=False),
     Column("used_by_phone", String(32), nullable=True),
 )
+
+pairing_rate_limits_table = Table(
+    "pairing_rate_limits",
+    metadata,
+    Column("phone", String(32), primary_key=True),
+    Column("failed_count", Integer, nullable=False, default=0),
+    Column("window_started_at", Float, nullable=False),
+)
+
+_MAX_PAIRING_FAILURES = 5
+_PAIRING_RATE_WINDOW_SECONDS = 900.0
 
 
 @dataclass(frozen=True)
@@ -267,6 +279,19 @@ class MerchantStore:
             return None
         now = time.time()
         with self.engine.begin() as conn:
+            rl = conn.execute(
+                select(
+                    pairing_rate_limits_table.c.failed_count,
+                    pairing_rate_limits_table.c.window_started_at,
+                ).where(pairing_rate_limits_table.c.phone == normalized_phone)
+            ).first()
+            if (
+                rl is not None
+                and float(rl.window_started_at) >= now - _PAIRING_RATE_WINDOW_SECONDS
+                and int(rl.failed_count) >= _MAX_PAIRING_FAILURES
+            ):
+                return None
+
             row = conn.execute(
                 select(
                     pairing_codes_table.c.shop_domain,
@@ -278,6 +303,7 @@ class MerchantStore:
                 )
             ).first()
             if row is None:
+                self._record_pairing_failure(conn, normalized_phone, rl, now)
                 return None
 
             res = conn.execute(
@@ -290,7 +316,14 @@ class MerchantStore:
                 .values(used_by_phone=normalized_phone)
             )
             if res.rowcount != 1:
+                self._record_pairing_failure(conn, normalized_phone, rl, now)
                 return None
+
+            conn.execute(
+                delete(pairing_rate_limits_table).where(
+                    pairing_rate_limits_table.c.phone == normalized_phone
+                )
+            )
 
             shop_domain = str(row.shop_domain)
             role = str(row.role)
@@ -336,6 +369,27 @@ class MerchantStore:
                 shop_domain=str(shop_row.shop_domain),
                 role=role,
                 merchant=merchant,
+            )
+
+    @staticmethod
+    def _record_pairing_failure(conn: Any, phone: str, existing_rl: Any, now: float) -> None:
+        if existing_rl is None:
+            conn.execute(
+                insert(pairing_rate_limits_table).values(
+                    phone=phone, failed_count=1, window_started_at=now
+                )
+            )
+        elif float(existing_rl.window_started_at) < now - _PAIRING_RATE_WINDOW_SECONDS:
+            conn.execute(
+                update(pairing_rate_limits_table)
+                .where(pairing_rate_limits_table.c.phone == phone)
+                .values(failed_count=1, window_started_at=now)
+            )
+        else:
+            conn.execute(
+                update(pairing_rate_limits_table)
+                .where(pairing_rate_limits_table.c.phone == phone)
+                .values(failed_count=int(existing_rl.failed_count) + 1)
             )
 
     def get_merchant_by_phone(self, phone: str) -> LinkedMerchant | None:

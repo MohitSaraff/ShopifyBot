@@ -111,6 +111,16 @@ def test_store_encrypts_tokens_and_enforces_single_use_states_and_codes() -> Non
     # Replay fails
     assert store.redeem_pairing_code(code, "919999999999") is None
 
+    # Rate limit blocks brute-force pairing guesses after 5 failed attempts
+    valid_code = store.create_pairing_code("demo-a.myshopify.com", role="staff")
+    attacker = "911111111111"
+    for guess in ("000001", "000002", "000003", "000004", "000005"):
+        assert store.redeem_pairing_code(guess, attacker) is None
+    assert store.redeem_pairing_code(valid_code, attacker) is None
+    # Unrelated phone can still redeem the valid code
+    assert store.redeem_pairing_code(valid_code, "912222222222") is not None
+    assert store.unlink_phone("912222222222") is True
+
     # Lookup by phone works
     fetched = store.get_merchant_by_phone("919876543210")
     assert fetched is not None
