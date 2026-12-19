@@ -682,3 +682,18 @@ class ShopifyClient:
         if resp.is_error:
             raise ShopifyError(f"Shopify update_product failed ({resp.status_code}): {resp.text}")
         return self._to_product(resp.json())
+
+    async def update_variant(self, variant_id: int, patch: dict[str, Any]) -> dict[str, Any]:
+        """Update a single variant in-place via PUT /admin/api/{version}/variants/{id}.json.
+
+        Using the variant endpoint avoids replacing the product's variant list and
+        cannot accidentally delete unlisted variants on large products.
+        """
+        resp = await self._request(
+            "PUT",
+            f"/variants/{variant_id}.json",
+            json={"variant": {"id": variant_id, **patch}},
+        )
+        if resp.is_error:
+            raise ShopifyError(f"Shopify update_variant failed ({resp.status_code}): {resp.text}")
+        return resp.json().get("variant") or {}

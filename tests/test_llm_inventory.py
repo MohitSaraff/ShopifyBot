@@ -615,22 +615,12 @@ def test_variant_specific_price_update_preserves_other_variants() -> None:
             },
         )
     )
-    update_route = respx.put(
-        "https://demo-store.myshopify.com/admin/api/2024-10/products/9001.json"
+    variant_route = respx.put(
+        "https://demo-store.myshopify.com/admin/api/2024-10/variants/12.json"
     ).mock(
         return_value=httpx.Response(
             200,
-            json={
-                "product": {
-                    "id": 9001,
-                    "title": "Purple Cotton Kurta",
-                    "handle": "purple-cotton-kurta",
-                    "variants": [
-                        {"id": 11, "title": "S", "price": "2499.00"},
-                        {"id": 12, "title": "M", "price": "2799.00"},
-                    ],
-                }
-            },
+            json={"variant": {"id": 12, "title": "M", "price": "2799.00"}},
         )
     )
     respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
@@ -652,9 +642,9 @@ def test_variant_specific_price_update_preserves_other_variants() -> None:
     )
 
     assert resp.status_code == 200
-    assert update_route.call_count == 1
-    sent_variants = json.loads(update_route.calls.last.request.content)["product"]["variants"]
-    assert sent_variants == [{"id": 11}, {"id": 12, "price": "2799.00"}]
+    assert variant_route.call_count == 1
+    sent_variant = json.loads(variant_route.calls.last.request.content)["variant"]
+    assert sent_variant == {"id": 12, "price": "2799.00"}
 
 
 @pytest.mark.asyncio
