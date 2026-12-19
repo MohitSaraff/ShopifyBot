@@ -17,6 +17,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 from pydantic import ValidationError
 
+from shopify_bot.alerts import create_shopify_alerts_router
 from shopify_bot.config import MerchantConfig, Settings, get_settings, normalize_phone
 from shopify_bot.llm_parser import (
     NATURAL_USAGE_HELP,
@@ -42,6 +43,13 @@ logger = logging.getLogger(__name__)
 
 _LINK_CODE_RE = re.compile(r"^\s*link\s+(\d{6})\s*$", re.IGNORECASE)
 _ADD_STAFF_RE = re.compile(r"^\s*add\s+staff\s*$", re.IGNORECASE)
+_LIST_STAFF_RE = re.compile(r"^\s*list\s+staff\s*$", re.IGNORECASE)
+_REMOVE_STAFF_RE = re.compile(r"^\s*remove\s+staff\s+([+\d\s\-()]+)\s*$", re.IGNORECASE)
+_USAGE_RE = re.compile(r"^\s*(?:usage|plan)\s*$", re.IGNORECASE)
+
+_MUTATING_ACTIONS = frozenset(
+    {"create", "update", "set_inventory", "adjust_inventory", "set_status"}
+)
 
 
 class MessageDeduplicator:
@@ -120,6 +128,7 @@ class PendingConfirmation:
     product_id: int
     title: str
     status: str
+    quota_counted: bool = False
 
 
 class PendingConfirmationBuffer:
@@ -349,6 +358,11 @@ async def process_whatsapp_message(
     image_buffer: PendingImageBuffer | None = None,
     confirm_buffer: PendingConfirmationBuffer | None = None,
     auto_publish_online_store: bool = False,
+    *,
+    sender_role: str = "owner",
+    shop_domain: str | None = None,
+    merchant_store: MerchantStore | None = None,
+    free_plan_monthly_limit: int = 0,
 ) -> None:
     """Handle one incoming WhatsApp message end-to-end without aborting batch siblings."""
     try:
@@ -362,6 +376,10 @@ async def process_whatsapp_message(
                     image_buffer=image_buffer,
                     confirm_buffer=confirm_buffer,
                     auto_publish_online_store=auto_publish_online_store,
+                    sender_role=sender_role,
+                    shop_domain=shop_domain,
+                    merchant_store=merchant_store,
+                    free_plan_monthly_limit=free_plan_monthly_limit,
                 )
             return
         await _process_whatsapp_message_inner(
@@ -372,6 +390,10 @@ async def process_whatsapp_message(
             image_buffer=image_buffer,
             confirm_buffer=confirm_buffer,
             auto_publish_online_store=auto_publish_online_store,
+            sender_role=sender_role,
+            shop_domain=shop_domain,
+            merchant_store=merchant_store,
+            free_plan_monthly_limit=free_plan_monthly_limit,
         )
     except Exception:
         logger.exception("Unhandled error while processing WhatsApp message %s", message.get("id"))
@@ -402,6 +424,11 @@ async def _handle_interactive_reply(
     sender: str,
     message: dict[str, Any],
     confirm_buffer: PendingConfirmationBuffer | None,
+    *,
+    sender_role: str = "owner",
+    shop_domain: str | None = None,
+    merchant_store: MerchantStore | None = None,
+    free_plan_monthly_limit: int = 0,
 ) -> None:
     interactive = message.get("interactive") or {}
     button_reply = interactive.get("button_reply") or {}
@@ -421,6 +448,26 @@ async def _handle_interactive_reply(
         return
 
     if verb == "confirm":
+        if sender_role == "staff" and pending.status in ("active", "archived"):
+            await _safe_reply(
+                whatsapp,
+                sender,
+                "Only a store owner can publish or archive products.",
+            )
+            return
+        if merchant_store is not None and shop_domain and not pending.quota_counted:
+            allowed, used_count, eff_limit = merchant_store.check_and_increment_usage(
+                shop_domain,
+                default_free_limit=free_plan_monthly_limit,
+            )
+            if not allowed:
+                await _safe_reply(
+                    whatsapp,
+                    sender,
+                    f"Monthly limit reached ({used_count}/{eff_limit} actions on your free plan "
+                    "this month). Upgrade to Pro for unlimited catalog & inventory actions.",
+                )
+                return
         try:
             updated = await shopify.set_product_status(pending.product_id, pending.status)
         except ShopifyError as exc:
@@ -449,13 +496,27 @@ async def _process_whatsapp_message_inner(
     image_buffer: PendingImageBuffer | None = None,
     confirm_buffer: PendingConfirmationBuffer | None = None,
     auto_publish_online_store: bool = False,
+    sender_role: str = "owner",
+    shop_domain: str | None = None,
+    merchant_store: MerchantStore | None = None,
+    free_plan_monthly_limit: int = 0,
 ) -> None:
     sender = str(message["from"])
     msg_type = message.get("type")
     usage_text = NATURAL_USAGE_HELP if llm_parser is not None else USAGE_HELP
 
     if msg_type == "interactive":
-        await _handle_interactive_reply(whatsapp, shopify, sender, message, confirm_buffer)
+        await _handle_interactive_reply(
+            whatsapp,
+            shopify,
+            sender,
+            message,
+            confirm_buffer,
+            sender_role=sender_role,
+            shop_domain=shop_domain,
+            merchant_store=merchant_store,
+            free_plan_monthly_limit=free_plan_monthly_limit,
+        )
         return
 
     raw_text: str | None = None
@@ -594,6 +655,60 @@ async def _process_whatsapp_message_inner(
         await _safe_reply(whatsapp, sender, usage_text)
         return
 
+    # Enforce multi-staff role permissions (staff can manage stock & create drafts only;
+    # owners control editing, publishing, and archiving existing products).
+    staff_draft_forced = False
+    if sender_role == "staff":
+        if command.action in ("set_status", "update"):
+            await _safe_reply(
+                whatsapp,
+                sender,
+                "Staff accounts can manage stock and create draft products, "
+                "but only a store owner can edit, publish, or archive existing products.",
+            )
+            return
+        if command.action == "create" and command.status != "draft":
+            command = command.model_copy(update={"status": "draft"})
+            staff_draft_forced = True
+
+    # Check photo presence before quota or popping buffered photos so an over-quota create
+    # never discards the seller's queued product images.
+    has_buffered_photo = (image_buffer.peek_count(sender) if image_buffer is not None else 0) > 0
+    if command.action == "create" and not current_media_id and not has_buffered_photo:
+        await _safe_reply(
+            whatsapp,
+            sender,
+            f"Please attach a product photo when creating a new product.\n\n{usage_text}",
+        )
+        return
+
+    # Enforce per-store monthly plan quota for mutating catalog/inventory actions.
+    # Deferred archive confirmations only consume quota once confirmed by the owner.
+    is_deferred_archive = (
+        command.action == "set_status"
+        and command.status == "archived"
+        and confirm_buffer is not None
+    )
+    if command.action in _MUTATING_ACTIONS and merchant_store is not None and shop_domain:
+        if is_deferred_archive:
+            allowed, used_count, eff_limit = merchant_store.has_remaining_quota(
+                shop_domain,
+                default_free_limit=free_plan_monthly_limit,
+            )
+        else:
+            allowed, used_count, eff_limit = merchant_store.check_and_increment_usage(
+                shop_domain,
+                default_free_limit=free_plan_monthly_limit,
+            )
+        if not allowed:
+            await _safe_reply(
+                whatsapp,
+                sender,
+                f"Monthly limit reached ({used_count}/{eff_limit} actions on your free plan "
+                "this month). Upgrade to Pro for unlimited catalog & inventory actions.",
+            )
+            return
+
     # Collect buffered photos only for new product creation; updates only use an image
     # explicitly attached to the update message itself so text edits never steal queued photos.
     media_ids: list[str] = []
@@ -604,14 +719,6 @@ async def _process_whatsapp_message_inner(
             media_ids.append(str(current_media_id))
     elif command.action == "update" and current_media_id:
         media_ids.append(str(current_media_id))
-
-    if command.action == "create" and not media_ids:
-        await _safe_reply(
-            whatsapp,
-            sender,
-            f"Please attach a product photo when creating a new product.\n\n{usage_text}",
-        )
-        return
 
     images: list[dict[str, str]] | None = None
     if media_ids:
@@ -635,6 +742,11 @@ async def _process_whatsapp_message_inner(
                 command,
                 images,
                 auto_publish_online_store=auto_publish_online_store,
+                extra_note=(
+                    "Note: Created as Draft (staff accounts require an owner to publish)."
+                    if staff_draft_forced
+                    else None
+                ),
             )
         elif command.action == "update":
             await _handle_update(
@@ -681,6 +793,7 @@ async def _handle_create(
     images: list[dict[str, str]] | None,
     *,
     auto_publish_online_store: bool = False,
+    extra_note: str | None = None,
 ) -> None:
     if not command.title or not command.price:
         await _safe_reply(
@@ -707,6 +820,8 @@ async def _handle_create(
     )
 
     notes: list[str] = []
+    if extra_note:
+        notes.append(extra_note)
     created_variants = product.raw.get("variants") or []
 
     # Set initial inventory levels if requested
@@ -925,7 +1040,12 @@ async def _handle_update(
     if defer_archive and confirm_buffer is not None:
         token = confirm_buffer.create(
             sender,
-            PendingConfirmation(product_id=product.id, title=product.title, status="archived"),
+            PendingConfirmation(
+                product_id=product.id,
+                title=product.title,
+                status="archived",
+                quota_counted=True,
+            ),
         )
         prefix = "Product details updated. " if (has_product_fields or variant_patch) else ""
         try:
@@ -1147,6 +1267,61 @@ async def _handle_add_staff(
     )
 
 
+async def _handle_list_staff(
+    whatsapp: WhatsAppClient,
+    store: MerchantStore,
+    linked: LinkedMerchant,
+) -> None:
+    if linked.role != "owner":
+        await _safe_reply(
+            whatsapp, linked.phone, "Only the store owner can view linked team members."
+        )
+        return
+    members = store.list_shop_phones(linked.shop_domain)
+    if not members:
+        await _safe_reply(whatsapp, linked.phone, f"No phones linked to {linked.shop_domain}.")
+        return
+    lines = [f"Team for {linked.shop_domain}:"]
+    for phone, role in members:
+        lines.append(f"- {phone} ({role})")
+    await _safe_reply(whatsapp, linked.phone, "\n".join(lines))
+
+
+async def _handle_remove_staff(
+    whatsapp: WhatsAppClient,
+    store: MerchantStore,
+    linked: LinkedMerchant,
+    target_phone: str,
+) -> None:
+    if linked.role != "owner":
+        await _safe_reply(whatsapp, linked.phone, "Only the store owner can remove staff members.")
+        return
+    _, msg = store.remove_staff_phone(linked.shop_domain, target_phone)
+    await _safe_reply(whatsapp, linked.phone, msg)
+
+
+async def _handle_usage_status(
+    whatsapp: WhatsAppClient,
+    store: MerchantStore,
+    linked: LinkedMerchant,
+    free_plan_monthly_limit: int,
+) -> None:
+    plan, custom_limit = store.get_shop_plan(linked.shop_domain)
+    used = store.get_monthly_usage(linked.shop_domain)
+    if custom_limit is not None:
+        limit = custom_limit
+    elif plan == "pro":
+        limit = 0
+    else:
+        limit = max(0, int(free_plan_monthly_limit))
+    limit_str = f"{used} / {limit}" if limit > 0 else f"{used} (unlimited)"
+    await _safe_reply(
+        whatsapp,
+        linked.phone,
+        f"Store: {linked.shop_domain}\nPlan: {plan}\nActions this month: {limit_str}",
+    )
+
+
 def create_app(
     *,
     settings: Settings | None = None,
@@ -1195,6 +1370,16 @@ def create_app(
         create_oauth_router(
             get_cfg=_get_settings,
             get_store=_get_merchant_store,
+        )
+    )
+    app.include_router(
+        create_shopify_alerts_router(
+            get_cfg=_get_settings,
+            get_whatsapp=_get_whatsapp_client,
+            get_store=_get_merchant_store,
+            is_duplicate_webhook=lambda wid: (
+                not _get_deduplicator(_get_settings()).mark_if_new(wid)
+            ),
         )
     )
 
@@ -1317,9 +1502,9 @@ def create_app(
         dedup = _get_deduplicator(cfg)
         store = _get_merchant_store(cfg)
         img_buf = _get_image_buffer(cfg)
-        queued_jobs: list[tuple[dict[str, Any], str, MerchantConfig]] = []
+        queued_jobs: list[tuple[dict[str, Any], str, MerchantConfig, str, str | None]] = []
         pairing_replies: list[tuple[str, LinkedMerchant | None]] = []
-        staff_jobs: list[LinkedMerchant] = []
+        staff_jobs: list[tuple[str, LinkedMerchant, str | None]] = []
         duplicates_ignored = 0
 
         for msg in messages:
@@ -1357,12 +1542,25 @@ def create_app(
                 duplicates_ignored += 1
                 continue
 
-            # 3. Linked store owners can generate a one-time staff pairing code via "ADD STAFF"
-            if db_link is not None and store is not None and _ADD_STAFF_RE.match(raw_text):
-                staff_jobs.append(db_link)
-                continue
+            # 3. Linked store team & plan commands (ADD STAFF, LIST STAFF, REMOVE STAFF, USAGE)
+            if db_link is not None and store is not None:
+                if _ADD_STAFF_RE.match(raw_text):
+                    staff_jobs.append(("add", db_link, None))
+                    continue
+                if _LIST_STAFF_RE.match(raw_text):
+                    staff_jobs.append(("list", db_link, None))
+                    continue
+                remove_match = _REMOVE_STAFF_RE.match(raw_text)
+                if remove_match is not None:
+                    staff_jobs.append(("remove", db_link, remove_match.group(1)))
+                    continue
+                if _USAGE_RE.match(raw_text):
+                    staff_jobs.append(("usage", db_link, None))
+                    continue
 
-            queued_jobs.append((msg, sender, merchant))
+            sender_role = db_link.role if db_link is not None else "owner"
+            db_shop_domain = db_link.shop_domain if db_link is not None else None
+            queued_jobs.append((msg, sender, merchant, sender_role, db_shop_domain))
 
         total_queued = len(queued_jobs) + len(pairing_replies) + len(staff_jobs)
         if total_queued:
@@ -1377,15 +1575,30 @@ def create_app(
                     linked_now,
                     connect_url,
                 )
-            for linked in staff_jobs:
+            for action_kind, linked, arg in staff_jobs:
                 assert store is not None
-                background_tasks.add_task(_handle_add_staff, wa_client, store, linked)
+                if action_kind == "add":
+                    background_tasks.add_task(_handle_add_staff, wa_client, store, linked)
+                elif action_kind == "list":
+                    background_tasks.add_task(_handle_list_staff, wa_client, store, linked)
+                elif action_kind == "remove":
+                    background_tasks.add_task(
+                        _handle_remove_staff, wa_client, store, linked, arg or ""
+                    )
+                elif action_kind == "usage":
+                    background_tasks.add_task(
+                        _handle_usage_status,
+                        wa_client,
+                        store,
+                        linked,
+                        cfg.free_plan_monthly_limit,
+                    )
 
         if queued_jobs:
             wa_client = _get_whatsapp_client(cfg)
             semaphore = _get_semaphore(cfg)
             parser = _get_llm_parser(cfg)
-            for msg, sender, merchant in queued_jobs:
+            for msg, sender, merchant, sender_role, db_shop_domain in queued_jobs:
                 sh_client = _get_shopify_client_for_merchant(sender, merchant)
                 background_tasks.add_task(
                     process_whatsapp_message,
@@ -1397,6 +1610,10 @@ def create_app(
                     img_buf,
                     pending_confirmations,
                     cfg.shopify_auto_publish_online_store,
+                    sender_role=sender_role,
+                    shop_domain=db_shop_domain,
+                    merchant_store=store,
+                    free_plan_monthly_limit=cfg.free_plan_monthly_limit,
                 )
 
         result: dict[str, Any] = {"status": "ok", "queued": total_queued}
