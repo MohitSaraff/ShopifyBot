@@ -831,3 +831,99 @@ def test_vercel_ai_gateway_defaults() -> None:
     assert cfg.openai_api_key == "vck_test_gateway_key"
     assert cfg.openai_base_url == "https://ai-gateway.vercel.sh/v1"
     assert cfg.openai_model == "openai/gpt-4o-mini"
+
+
+@pytest.mark.asyncio
+async def test_resolve_product_fuzzy_fallback_matches_voice_mishearing() -> None:
+    from shopify_bot.app import _resolve_product
+    from shopify_bot.llm_parser import SellerCommand
+    from shopify_bot.shopify import ShopifyProduct
+
+    kurta = ShopifyProduct(
+        id=10471085637730,
+        title="Royal Purple Cotton Kurta",
+        handle="royal-purple-cotton-kurta",
+        admin_url="https://demo.myshopify.com/admin/products/10471085637730",
+        storefront_url="https://demo.myshopify.com/products/royal-purple-cotton-kurta",
+        raw={},
+    )
+    shirt = ShopifyProduct(
+        id=2000,
+        title="Blue Linen Shirt",
+        handle="blue-linen-shirt",
+        admin_url="https://demo.myshopify.com/admin/products/2000",
+        storefront_url="https://demo.myshopify.com/products/blue-linen-shirt",
+        raw={},
+    )
+
+    class FakeShopify:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            self.queries.append(query)
+            if query == "Royal Purple Cotta":
+                return []
+            return [kurta, shirt]
+
+    fake = FakeShopify()
+    cmd = SellerCommand(action="get_inventory", product_query="Royal Purple Cotta")
+    product, err = await _resolve_product(fake, cmd)  # type: ignore[arg-type]
+
+    assert err is None
+    assert product is not None
+    assert product.id == kurta.id
+    assert fake.queries == [
+        "Royal Purple Cotta",
+        "title:royal OR title:purple OR title:cotta",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resolve_product_fuzzy_fallback_rejects_unrelated_and_disambiguates_close() -> None:
+    from shopify_bot.app import _resolve_product
+    from shopify_bot.llm_parser import SellerCommand
+    from shopify_bot.shopify import ShopifyProduct
+
+    p1 = ShopifyProduct(
+        id=1,
+        title="Royal Purple Cotton Kurta",
+        handle="royal-purple-cotton-kurta",
+        admin_url="https://demo.myshopify.com/admin/products/1",
+        storefront_url="https://demo.myshopify.com/products/royal-purple-cotton-kurta",
+        raw={},
+    )
+    p2 = ShopifyProduct(
+        id=2,
+        title="Royal Purple Cotton Kurti",
+        handle="royal-purple-cotton-kurti",
+        admin_url="https://demo.myshopify.com/admin/products/2",
+        storefront_url="https://demo.myshopify.com/products/royal-purple-cotton-kurti",
+        raw={},
+    )
+
+    class FakeShopify:
+        def __init__(self, candidates: list[ShopifyProduct]) -> None:
+            self._candidates = candidates
+
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            if query in {"Royal Purple Cotta", "Green Leather Jacket"}:
+                return []
+            return self._candidates
+
+    # Ambiguous close matches must prompt for disambiguation instead of guessing.
+    product, err = await _resolve_product(
+        FakeShopify([p1, p2]),  # type: ignore[arg-type]
+        SellerCommand(action="get_inventory", product_query="Royal Purple Cotta"),
+    )
+    assert product is None
+    assert err is not None
+    assert "Found multiple products matching 'Royal Purple Cotta'" in err
+
+    # Unrelated query must not match an unrelated product.
+    product, err = await _resolve_product(
+        FakeShopify([p1]),  # type: ignore[arg-type]
+        SellerCommand(action="get_inventory", product_query="Green Leather Jacket"),
+    )
+    assert product is None
+    assert err == "No product found matching 'Green Leather Jacket'."

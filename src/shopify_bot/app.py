@@ -10,6 +10,7 @@ import secrets
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Any
 
 import uvicorn
@@ -230,6 +231,30 @@ def _match_variant(
     return None, f"Could not uniquely match variant '{variant_query}'. Available: {names}"
 
 
+_TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+_SEARCH_STOPWORDS = frozenset({"and", "or", "not", "the", "of", "for", "a", "an", "in", "to"})
+_FUZZY_MIN_SCORE = 0.65
+_FUZZY_MARGIN = 0.12
+
+
+def _fuzzy_title_score(query: str, title: str) -> float:
+    """Return similarity in [0, 1] between a spoken/typed query and a Shopify product title."""
+    q_norm = " ".join(_TOKEN_RE.findall(query.lower()))
+    t_norm = " ".join(_TOKEN_RE.findall(title.lower()))
+    if not q_norm or not t_norm:
+        return 0.0
+    if q_norm == t_norm:
+        return 1.0
+    seq_ratio = SequenceMatcher(None, q_norm, t_norm).ratio()
+    q_tokens = [t for t in q_norm.split() if t not in _SEARCH_STOPWORDS] or q_norm.split()
+    t_tokens = t_norm.split()
+    token_scores = [
+        max(SequenceMatcher(None, qt, tt).ratio() for tt in t_tokens) for qt in q_tokens
+    ]
+    avg_token = sum(token_scores) / len(token_scores)
+    return 0.4 * seq_ratio + 0.6 * avg_token
+
+
 async def _resolve_product(
     shopify: ShopifyClient,
     command: SellerCommand,
@@ -244,7 +269,31 @@ async def _resolve_product(
 
     matches = await shopify.search_products(query, limit=5)
     if not matches:
-        return None, f"No product found matching '{query}'."
+        # Fallback for voice mishearings (e.g. "Royal Purple Cotta" -> "Royal Purple Cotton Kurta")
+        # and typos where Shopify's strict all-terms search returns no results.
+        tokens = [
+            t
+            for t in _TOKEN_RE.findall(query.lower())
+            if len(t) >= 2 and t not in _SEARCH_STOPWORDS
+        ]
+        candidates: list[ShopifyProduct] = []
+        if len(tokens) >= 2:
+            or_query = " OR ".join(f"title:{t}" for t in tokens[:6])
+            candidates = await shopify.search_products(or_query, limit=15)
+        if not candidates:
+            candidates = await shopify.search_products("", limit=50)
+
+        scored = sorted(
+            ((_fuzzy_title_score(query, p.title), p) for p in candidates),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        strong = [(score, p) for score, p in scored if score >= _FUZZY_MIN_SCORE]
+        if not strong:
+            return None, f"No product found matching '{query}'."
+        if len(strong) == 1 or (strong[0][0] - strong[1][0]) >= _FUZZY_MARGIN:
+            return strong[0][1], None
+        matches = [p for _, p in strong[:5]]
     if len(matches) == 1:
         return matches[0], None
 
