@@ -1397,7 +1397,8 @@ async def _handle_list_products(
         return "\n".join(out)
 
     if command.out_of_stock_only or command.low_stock_only:
-        cutoff = 0 if command.out_of_stock_only else low_stock_threshold
+        only_out = command.out_of_stock_only and not command.low_stock_only
+        cutoff = 0 if only_out else low_stock_threshold
         matched_lines: list[str] = []
         for p in products:
             for v in p.raw.get("variants") or []:
@@ -1412,7 +1413,7 @@ async def _handle_list_products(
             else None
         )
         if not matched_lines:
-            if command.out_of_stock_only:
+            if only_out:
                 msg = f"No out-of-stock items found across the {len(products)} checked products."
             else:
                 msg = (
@@ -1424,8 +1425,8 @@ async def _handle_list_products(
             await _safe_reply(whatsapp, sender, msg)
             return
         header = (
-            "Out-of-stock items (0 left):"
-            if command.out_of_stock_only
+            "Out-of-stock items (0 or fewer left):"
+            if only_out
             else f"Low-stock items (<= {low_stock_threshold} left):"
         )
         await _safe_reply(whatsapp, sender, _fit_lines(header, matched_lines, footer=scope_note))
