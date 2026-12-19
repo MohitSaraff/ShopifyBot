@@ -3,6 +3,7 @@
 import json
 import logging
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, Field, field_validator
@@ -281,9 +282,18 @@ class OpenAICommandParser:
         base_url: str = "https://api.openai.com/v1",
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
+        cleaned_url = base_url.strip().rstrip("/")
+        parsed = urlparse(cleaned_url)
+        host = (parsed.hostname or "").lower()
+        is_local = host in ("localhost", "127.0.0.1", "::1")
+        if parsed.scheme != "https" and not (parsed.scheme == "http" and is_local):
+            raise ValueError(
+                "OPENAI_BASE_URL must use https:// for remote endpoints "
+                "(http:// is only allowed for localhost/127.0.0.1)."
+            )
         self.api_key = api_key.strip()
         self.model = model.strip() or "gpt-4o-mini"
-        self.base_url = base_url.rstrip("/")
+        self.base_url = cleaned_url
         self._http_client = http_client
 
     async def parse(self, text: str, *, has_image: bool = False) -> SellerCommand:

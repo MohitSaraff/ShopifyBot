@@ -537,3 +537,11 @@ def test_set_status_and_disambiguation_when_multiple_products_match() -> None:
     replies = [json.loads(c.request.content)["text"]["body"] for c in reply_route.calls]
     assert "Found multiple products matching 'Kurta'" in replies[0]
     assert "Status: draft" in replies[1]
+
+
+def test_openai_parser_rejects_remote_http_base_url() -> None:
+    with pytest.raises(ValueError, match="https://"):
+        OpenAICommandParser(api_key="sk-test", base_url="http://proxy.example.com/v1")
+
+    local_parser = OpenAICommandParser(api_key="sk-test", base_url="http://localhost:11434/v1")
+    assert local_parser.base_url == "http://localhost:11434/v1"
