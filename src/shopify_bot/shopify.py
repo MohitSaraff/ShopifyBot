@@ -539,10 +539,15 @@ class ShopifyClient:
                 matched = (prof_id, name)
                 break
         if matched is None:
-            for prof_id, name in profiles:
-                if target in name.strip().lower() or name.strip().lower() in target:
-                    matched = (prof_id, name)
-                    break
+            partial_matches = [
+                (prof_id, name)
+                for prof_id, name in profiles
+                if target in name.strip().lower() or name.strip().lower() in target
+            ]
+            if len(partial_matches) == 1:
+                matched = partial_matches[0]
+            elif len(partial_matches) > 1:
+                return None, [name for _, name in partial_matches]
 
         if matched is None:
             return None, available_names

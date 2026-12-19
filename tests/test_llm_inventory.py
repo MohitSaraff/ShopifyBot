@@ -759,3 +759,42 @@ def test_text_only_update_does_not_steal_buffered_photos() -> None:
     assert update_route.call_count == 1
     sent_product = json.loads(update_route.calls.last.request.content)["product"]
     assert "images" not in sent_product
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_assign_shipping_profile_rejects_ambiguous_partial_match() -> None:
+    from shopify_bot.shopify import ShopifyClient
+
+    gql_route = respx.post("https://demo-store.myshopify.com/admin/api/2024-10/graphql.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "deliveryProfiles": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": "gid://shopify/DeliveryProfile/1",
+                                    "name": "India Standard",
+                                }
+                            },
+                            {
+                                "node": {
+                                    "id": "gid://shopify/DeliveryProfile/2",
+                                    "name": "India Express",
+                                }
+                            },
+                        ]
+                    }
+                }
+            },
+        )
+    )
+    client = ShopifyClient(store_domain="demo-store.myshopify.com", access_token="shpat_test")
+    matched, candidates = await client.assign_shipping_profile([11, 12], "India")
+
+    assert matched is None
+    assert candidates == ["India Standard", "India Express"]
+    # Must NOT have issued a deliveryProfileUpdate mutation
+    assert gql_route.call_count == 1
