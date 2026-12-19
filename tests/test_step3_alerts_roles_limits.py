@@ -315,7 +315,7 @@ def test_staff_role_enforces_draft_creation_and_blocks_publish_and_team_manageme
     )
     assert r2.status_code == 200
     reply2 = json.loads(wa_route.calls[-1].request.content)["text"]["body"]
-    assert "only a store owner can publish or archive" in reply2.lower()
+    assert "only a store owner can edit, publish, or archive" in reply2.lower()
 
     # 3. Owner lists & removes staff
     _post_wa(

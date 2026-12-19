@@ -636,18 +636,15 @@ async def _process_whatsapp_message_inner(
         return
 
     # Enforce multi-staff role permissions (staff can manage stock & create drafts only;
-    # owners control publishing and archiving).
+    # owners control editing, publishing, and archiving existing products).
     staff_draft_forced = False
     if sender_role == "staff":
-        if command.action in ("set_status", "update") and command.status in (
-            "active",
-            "archived",
-        ):
+        if command.action in ("set_status", "update"):
             await _safe_reply(
                 whatsapp,
                 sender,
-                "Staff accounts can manage stock and create drafts, "
-                "but only a store owner can publish or archive products.",
+                "Staff accounts can manage stock and create draft products, "
+                "but only a store owner can edit, publish, or archive existing products.",
             )
             return
         if command.action == "create" and command.status != "draft":
