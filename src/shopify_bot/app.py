@@ -593,6 +593,8 @@ async def _handle_update(
         )
     )
 
+    notes: list[str] = []
+    matched_variant_id: int | None = None
     if variant_patch and command.variant_query:
         existing_variants = target.raw.get("variants") or []
         matched_variant, v_err = _match_variant(existing_variants, command.variant_query)
@@ -603,7 +605,7 @@ async def _handle_update(
         if not matched_id:
             await _safe_reply(whatsapp, sender, "Matched variant is missing an ID.")
             return
-        await shopify.update_variant(int(matched_id), variant_patch)
+        matched_variant_id = int(matched_id)
         if has_product_fields:
             product = await shopify.update_product(
                 target.id,
@@ -615,7 +617,12 @@ async def _handle_update(
                 tags=command.tags or None,
                 status=command.status,
             )
+            try:
+                await shopify.update_variant(matched_variant_id, variant_patch)
+            except ShopifyError as exc:
+                notes.append(f"Note: Product saved, but variant update failed ({exc}).")
         else:
+            await shopify.update_variant(matched_variant_id, variant_patch)
             product = target
     else:
         product = await shopify.update_product(
@@ -630,7 +637,6 @@ async def _handle_update(
             status=command.status,
         )
 
-    notes: list[str] = []
     linked_collections: list[str] = []
     if command.collections:
         try:
