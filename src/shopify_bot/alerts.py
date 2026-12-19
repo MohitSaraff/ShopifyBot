@@ -101,10 +101,19 @@ def _resolve_alert_recipients(
     if not normalized:
         return []
     recipients: list[str] = []
+    staff_phones: set[str] = set()
     if merchant_store is not None:
-        recipients.extend(merchant_store.list_shop_owner_phones(normalized))
+        for phone, role in merchant_store.list_shop_phones(normalized):
+            if role == "owner":
+                recipients.append(phone)
+            else:
+                staff_phones.add(phone)
     for phone, m_cfg in cfg.merchant_map.items():
-        if m_cfg.store_domain == normalized and phone not in recipients:
+        if (
+            m_cfg.store_domain == normalized
+            and phone not in recipients
+            and phone not in staff_phones
+        ):
             recipients.append(phone)
     return recipients
 
