@@ -759,13 +759,23 @@ async def _handle_get_inventory(
         f"Inventory for {target.title} (ID: {target.id})",
         f"Status: {status}",
     ]
-    for v in variants:
+    footer = f"Admin URL: {target.admin_url}"
+    # Reserve space for footer and optional truncation notice within WhatsApp's 4,096-char limit
+    max_body_chars = 3900 - len(footer)
+    current_len = sum(len(line) + 1 for line in lines)
+    for idx, v in enumerate(variants):
         v_title = v.get("title") or "Default"
         qty = v.get("inventory_quantity")
         price = v.get("price")
         qty_str = str(qty) if qty is not None else "untracked"
-        lines.append(f"• {v_title}: {qty_str} in stock (Price: {price})")
-    lines.append(f"Admin URL: {target.admin_url}")
+        entry = f"• {v_title}: {qty_str} in stock (Price: {price})"
+        if current_len + len(entry) + 1 > max_body_chars:
+            remaining = len(variants) - idx
+            lines.append(f"...and {remaining} more variants (see Shopify Admin).")
+            break
+        lines.append(entry)
+        current_len += len(entry) + 1
+    lines.append(footer)
     await _safe_reply(whatsapp, sender, "\n".join(lines))
 
 
