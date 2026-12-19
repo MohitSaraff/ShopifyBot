@@ -631,7 +631,15 @@ async def _process_whatsapp_message_inner(
                 auto_publish_online_store=auto_publish_online_store,
             )
         elif command.action == "update":
-            await _handle_update(whatsapp, shopify, sender, command, images)
+            await _handle_update(
+                whatsapp,
+                shopify,
+                sender,
+                command,
+                images,
+                confirm_buffer=confirm_buffer,
+                auto_publish_online_store=auto_publish_online_store,
+            )
         elif command.action == "set_inventory":
             await _handle_inventory_change(whatsapp, shopify, sender, command, mode="set")
         elif command.action == "adjust_inventory":
@@ -784,11 +792,17 @@ async def _handle_update(
     sender: str,
     command: SellerCommand,
     images: list[dict[str, str]] | None,
+    *,
+    confirm_buffer: PendingConfirmationBuffer | None = None,
+    auto_publish_online_store: bool = False,
 ) -> None:
     target, err = await _resolve_product(shopify, command)
     if err or target is None:
         await _safe_reply(whatsapp, sender, err or "Product not found.")
         return
+
+    defer_archive = command.status == "archived" and confirm_buffer is not None
+    effective_status = None if defer_archive else command.status
 
     variant_patch: dict[str, Any] = {}
     if command.price is not None:
@@ -813,7 +827,7 @@ async def _handle_update(
             command.vendor,
             command.product_type,
             command.tags or None,
-            command.status,
+            effective_status,
         )
     )
 
@@ -839,7 +853,7 @@ async def _handle_update(
                 vendor=command.vendor,
                 product_type=command.product_type,
                 tags=command.tags or None,
-                status=command.status,
+                status=effective_status,
             )
             try:
                 await shopify.update_variant(matched_variant_id, variant_patch)
@@ -848,7 +862,7 @@ async def _handle_update(
         else:
             await shopify.update_variant(matched_variant_id, variant_patch)
             product = target
-    else:
+    elif has_product_fields or variant_patch:
         product = await shopify.update_product(
             target.id,
             title=command.title,
@@ -858,8 +872,10 @@ async def _handle_update(
             vendor=command.vendor,
             product_type=command.product_type,
             tags=command.tags or None,
-            status=command.status,
+            status=effective_status,
         )
+    else:
+        product = target
 
     linked_collections: list[str] = []
     if command.collections:
@@ -894,6 +910,30 @@ async def _handle_update(
                 "(ensure read_shipping & write_shipping scopes)."
             )
 
+    published_online_store = False
+    if auto_publish_online_store and effective_status == "active":
+        published_online_store, pub_note = await shopify.publish_to_online_store(product.id)
+        if not published_online_store and pub_note:
+            notes.append(f"Note: {pub_note}")
+
+    if defer_archive and confirm_buffer is not None:
+        token = confirm_buffer.create(
+            sender,
+            PendingConfirmation(product_id=product.id, title=product.title, status="archived"),
+        )
+        prefix = "Product details updated. " if (has_product_fields or variant_patch) else ""
+        try:
+            await whatsapp.send_interactive_buttons(
+                sender,
+                f"{prefix}Archive '{product.title}' (ID: {product.id})?\n"
+                "This hides the product from your storefront and active catalog.",
+                [(f"confirm:{token}", "Confirm Archive"), (f"cancel:{token}", "Cancel")],
+            )
+            return
+        except Exception as exc:
+            logger.warning("Interactive button send failed, falling back to text: %s", exc)
+            notes.append("Note: Archive confirmation button failed; product was not archived.")
+
     price_display = command.price or (
         str((product.raw.get("variants") or [{}])[0].get("price", ""))
     )
@@ -903,6 +943,8 @@ async def _handle_update(
         f"Price: {price_display}",
         f"ID: {product.id}",
     ]
+    if published_online_store:
+        lines.append("Online Store: Published")
     if linked_collections:
         lines.append(f"Collections: {', '.join(linked_collections)}")
     if matched_profile:
