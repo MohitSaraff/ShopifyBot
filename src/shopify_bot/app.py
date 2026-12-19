@@ -1463,9 +1463,8 @@ def create_app(
                 merchant.api_version,
             )
             client = cached_shopify_clients.get(cache_key)
-            if client is not None and (
-                client.access_token != merchant.access_token
-                or client.refresh_token != merchant.refresh_token
+            if client is not None and not client.matches_credentials(
+                merchant.access_token, merchant.refresh_token
             ):
                 client = None
         else:

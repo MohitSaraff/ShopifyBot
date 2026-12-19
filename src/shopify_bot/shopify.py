@@ -95,8 +95,11 @@ class ShopifyClient:
         )
         self.access_token = access_token
         self.refresh_token = refresh_token
+        self._initial_access_token = access_token
+        self._initial_refresh_token = refresh_token
         self._access_token_expires_at = access_token_expires_at
         self._on_token_refreshed = on_token_refreshed
+        self._tokens_dirty = False
         self.client_id = client_id
         self.client_secret = client_secret
         self.api_version = api_version
@@ -179,6 +182,26 @@ class ShopifyClient:
 
         raise ShopifyError(f"Shopify request failed: {last_exc}")
 
+    def matches_credentials(self, access_token: str, refresh_token: str) -> bool:
+        """Return True if incoming credentials match either initial or rotated tokens."""
+        return (access_token == self.access_token and refresh_token == self.refresh_token) or (
+            access_token == self._initial_access_token
+            and refresh_token == self._initial_refresh_token
+        )
+
+    def _try_persist_tokens(self) -> None:
+        if self._on_token_refreshed is None:
+            self._tokens_dirty = False
+            return
+        try:
+            self._on_token_refreshed(
+                self.access_token, self.refresh_token, self._access_token_expires_at
+            )
+            self._tokens_dirty = False
+        except Exception:
+            self._tokens_dirty = True
+            logger.exception("Failed to persist refreshed Shopify tokens for %s", self.store_domain)
+
     async def _get_access_token(self, *, force_refresh: bool = False) -> str:
         # Expiring offline OAuth token with refresh_token rotation
         if self.refresh_token and self.client_id and self.client_secret:
@@ -190,6 +213,8 @@ class ShopifyClient:
                     or time.time() < self._access_token_expires_at - 60
                 )
             ):
+                if self._tokens_dirty:
+                    self._try_persist_tokens()
                 return self.access_token
 
             async with self._token_lock:
@@ -234,13 +259,7 @@ class ShopifyClient:
                 self.access_token = new_token
                 self.refresh_token = new_refresh
                 self._access_token_expires_at = expires_at
-                if self._on_token_refreshed is not None:
-                    try:
-                        self._on_token_refreshed(new_token, new_refresh, expires_at)
-                    except Exception:
-                        logger.exception(
-                            "Failed to persist refreshed Shopify tokens for %s", self.store_domain
-                        )
+                self._try_persist_tokens()
                 return self.access_token
 
         if self.access_token:
