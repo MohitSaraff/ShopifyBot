@@ -959,6 +959,19 @@ async def test_resolve_product_fuzzy_safety_edges() -> None:
     assert product is None
     assert err == "No product found matching 'iPhone Case 16'."
 
+    # Spacing between letters and digits ("Hero12" vs "Hero 12") must still match the intended item.
+    class SpacedModelShopify:
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            if query == "GoPro Hero12 Blak":
+                return []
+            return [_prod(12, "GoPro Hero 12 Black"), _prod(13, "GoPro Hero12 Black Bundle")]
+
+    product, err = await _resolve_product(
+        SpacedModelShopify(),  # type: ignore[arg-type]
+        SellerCommand(action="get_inventory", product_query="GoPro Hero12 Blak"),
+    )
+    assert product is None or product.id == 12
+
     # 2. Weak OR matches must still fall back to catalog lookup.
     class WeakOrShopify:
         def __init__(self) -> None:
