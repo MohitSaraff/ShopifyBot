@@ -81,10 +81,11 @@ class Settings(BaseSettings):
     dedup_max_entries: int = 10000
     media_batch_window_seconds: int = 120
 
-    # Optional OpenAI natural-language command parsing
+    # Optional LLM natural-language command parsing (Vercel AI Gateway or OpenAI)
+    ai_gateway_api_key: str = ""
     openai_api_key: str = ""
-    openai_model: str = "gpt-4o-mini"
-    openai_base_url: str = "https://api.openai.com/v1"
+    openai_model: str = ""
+    openai_base_url: str = ""
 
     host: str = "0.0.0.0"
     port: int = 8000
@@ -122,11 +123,17 @@ class Settings(BaseSettings):
         self.shopify_client_id = self.shopify_client_id.strip()
         self.shopify_client_secret = self.shopify_client_secret.strip()
         self.merchants_json = self.merchants_json.strip()
+        self.ai_gateway_api_key = self.ai_gateway_api_key.strip()
         self.openai_api_key = self.openai_api_key.strip()
-        self.openai_model = self.openai_model.strip() or "gpt-4o-mini"
-        self.openai_base_url = (self.openai_base_url.strip() or "https://api.openai.com/v1").rstrip(
-            "/"
+        using_gateway = bool(self.ai_gateway_api_key and not self.openai_api_key)
+        if using_gateway:
+            self.openai_api_key = self.ai_gateway_api_key
+        default_model = "openai/gpt-4o-mini" if using_gateway else "gpt-4o-mini"
+        default_base_url = (
+            "https://ai-gateway.vercel.sh/v1" if using_gateway else "https://api.openai.com/v1"
         )
+        self.openai_model = self.openai_model.strip() or default_model
+        self.openai_base_url = (self.openai_base_url.strip() or default_base_url).rstrip("/")
         if self.openai_api_key:
             parsed_url = urlparse(self.openai_base_url)
             host = (parsed_url.hostname or "").lower()

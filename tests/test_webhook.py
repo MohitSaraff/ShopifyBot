@@ -31,6 +31,7 @@ def _make_settings(
         shopify_store_domain="demo-store.myshopify.com",
         shopify_access_token="shpat_token",
         openai_api_key="",
+        ai_gateway_api_key="",
     )
 
 

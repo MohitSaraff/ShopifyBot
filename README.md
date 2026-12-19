@@ -124,9 +124,10 @@ Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
 | `DEDUP_TTL_SECONDS` | No | `3600` | TTL (seconds) for ignoring retried duplicate WhatsApp `message.id` webhooks |
 | `DEDUP_MAX_ENTRIES` | No | `10000` | Maximum cached message IDs in the webhook deduplicator |
 | `MEDIA_BATCH_WINDOW_SECONDS` | No | `120` | Window (seconds) to buffer captionless photos for multi-photo product uploads |
-| `OPENAI_API_KEY` | Optional (Phase 1) | `""` | Enables natural-language product, inventory, variant, collection, and shipping commands |
-| `OPENAI_MODEL` | No | `gpt-4o-mini` | OpenAI model used for structured command extraction |
-| `OPENAI_BASE_URL` | No | `https://api.openai.com/v1` | OpenAI-compatible API base URL |
+| `AI_GATEWAY_API_KEY` | Optional (Phase 1) | `""` | Vercel AI Gateway key (auto-defaults to `https://ai-gateway.vercel.sh/v1` and `openai/gpt-4o-mini`) |
+| `OPENAI_API_KEY` | Optional (Phase 1) | `""` | Direct OpenAI API key (or OpenAI-compatible key) for natural-language commands |
+| `OPENAI_MODEL` | No | `openai/gpt-4o-mini` / `gpt-4o-mini` | Model override for structured command extraction |
+| `OPENAI_BASE_URL` | No | Gateway or OpenAI URL | OpenAI-compatible API base URL override (must use `https://` for remote hosts) |
 | `HOST` | No | `0.0.0.0` | Server bind address |
 | `PORT` | No | `8000` | Server bind port |
 

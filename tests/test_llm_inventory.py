@@ -814,3 +814,20 @@ def test_match_variant_rejects_exact_title_and_sku_collision() -> None:
     assert matched is None
     assert err is not None
     assert "Could not uniquely match" in err
+
+
+def test_vercel_ai_gateway_defaults() -> None:
+    cfg = Settings(
+        whatsapp_verify_token="verify-secret",
+        whatsapp_access_token="wa-token",
+        whatsapp_phone_number_id="100200300",
+        whatsapp_app_secret="test-app-secret",
+        whatsapp_allowed_senders="15551234567",
+        shopify_store_domain="demo-store.myshopify.com",
+        shopify_access_token="shpat_test",
+        ai_gateway_api_key="vck_test_gateway_key",
+        openai_api_key="",
+    )
+    assert cfg.openai_api_key == "vck_test_gateway_key"
+    assert cfg.openai_base_url == "https://ai-gateway.vercel.sh/v1"
+    assert cfg.openai_model == "openai/gpt-4o-mini"

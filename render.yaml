@@ -39,7 +39,11 @@ services:
         value: "10000"
       - key: MEDIA_BATCH_WINDOW_SECONDS
         value: "120"
+      - key: AI_GATEWAY_API_KEY
+        sync: false
       - key: OPENAI_API_KEY
         sync: false
       - key: OPENAI_MODEL
-        value: gpt-4o-mini
+        sync: false
+      - key: OPENAI_BASE_URL
+        sync: false
