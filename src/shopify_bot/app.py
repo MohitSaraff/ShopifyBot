@@ -128,6 +128,7 @@ class PendingConfirmation:
     product_id: int
     title: str
     status: str
+    quota_counted: bool = False
 
 
 class PendingConfirmationBuffer:
@@ -454,7 +455,7 @@ async def _handle_interactive_reply(
                 "Only a store owner can publish or archive products.",
             )
             return
-        if merchant_store is not None and shop_domain:
+        if merchant_store is not None and shop_domain and not pending.quota_counted:
             allowed, used_count, eff_limit = merchant_store.check_and_increment_usage(
                 shop_domain,
                 default_free_limit=free_plan_monthly_limit,
@@ -1036,7 +1037,12 @@ async def _handle_update(
     if defer_archive and confirm_buffer is not None:
         token = confirm_buffer.create(
             sender,
-            PendingConfirmation(product_id=product.id, title=product.title, status="archived"),
+            PendingConfirmation(
+                product_id=product.id,
+                title=product.title,
+                status="archived",
+                quota_counted=True,
+            ),
         )
         prefix = "Product details updated. " if (has_product_fields or variant_patch) else ""
         try:
