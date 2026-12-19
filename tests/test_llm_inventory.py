@@ -788,3 +788,16 @@ async def test_assign_shipping_profile_rejects_ambiguous_partial_match() -> None
     assert candidates == ["India Standard", "India Express"]
     # Must NOT have issued a deliveryProfileUpdate mutation
     assert gql_route.call_count == 1
+
+
+def test_match_variant_rejects_exact_title_and_sku_collision() -> None:
+    from shopify_bot.app import _match_variant
+
+    variants = [
+        {"id": 11, "title": "M", "sku": "SKU-1"},
+        {"id": 12, "title": "L", "sku": "M"},
+    ]
+    matched, err = _match_variant(variants, "M")
+    assert matched is None
+    assert err is not None
+    assert "Could not uniquely match" in err

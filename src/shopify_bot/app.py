@@ -138,11 +138,18 @@ def _match_variant(
         return None, f"Please specify which variant ({names})."
 
     q = variant_query.strip().lower()
-    for v in variants:
-        title = str(v.get("title") or "").strip().lower()
-        sku = str(v.get("sku") or "").strip().lower()
-        if title == q or (sku and sku == q):
-            return v, None
+    exact = [
+        v
+        for v in variants
+        if str(v.get("title") or "").strip().lower() == q
+        or (v.get("sku") and str(v.get("sku")).strip().lower() == q)
+    ]
+    if len(exact) == 1:
+        return exact[0], None
+    if len(exact) > 1:
+        names = ", ".join(str(v.get("title") or "Default") for v in exact)
+        return None, f"Could not uniquely match variant '{variant_query}'. Matching: {names}"
+
     partial = [
         v
         for v in variants
