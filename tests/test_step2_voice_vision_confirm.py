@@ -455,3 +455,71 @@ def test_auto_publish_online_store_on_publish_command() -> None:
     reply_text = json.loads(wa_route.calls.last.request.content)["text"]["body"]
     assert "Status: active" in reply_text
     assert "Online Store: Published" in reply_text
+
+
+@respx.mock
+def test_text_only_model_falls_back_cleanly_when_multimodal_rejected() -> None:
+    app = create_app(settings=_make_settings())
+    client = TestClient(app)
+
+    respx.get("https://graph.facebook.com/v21.0/img-txt").mock(
+        return_value=httpx.Response(
+            200, json={"url": "https://lookaside.fbsbx.com/img-txt", "mime_type": "image/jpeg"}
+        )
+    )
+    respx.get("https://lookaside.fbsbx.com/img-txt").mock(
+        return_value=httpx.Response(200, content=b"jpeg-bytes")
+    )
+    llm_route = respx.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            httpx.Response(400, json={"error": {"message": "Model does not support image inputs"}}),
+            httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": _cmd_json(
+                                    action="create",
+                                    title="Cotton Kurta",
+                                    description="Breathable cotton kurta.",
+                                    price="1999.00",
+                                )
+                            }
+                        }
+                    ]
+                },
+            ),
+        ]
+    )
+    create_route = respx.post(
+        "https://demo-store.myshopify.com/admin/api/2024-10/products.json"
+    ).mock(
+        return_value=httpx.Response(
+            201,
+            json={
+                "product": {
+                    "id": 602,
+                    "title": "Cotton Kurta",
+                    "handle": "cotton-kurta",
+                    "variants": [{"id": 1, "price": "1999.00"}],
+                }
+            },
+        )
+    )
+    respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.r"}]})
+    )
+
+    resp = _post_wa(
+        client,
+        {
+            "from": "919876543210",
+            "id": "w-txt-only-1",
+            "type": "image",
+            "image": {"id": "img-txt", "caption": "Cotton Kurta 1999"},
+        },
+    )
+    assert resp.status_code == 200
+    assert llm_route.call_count == 2
+    assert create_route.call_count == 1

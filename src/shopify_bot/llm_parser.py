@@ -383,27 +383,33 @@ class OpenAICommandParser:
         else:
             user_content = user_prompt
 
-        payload = {
-            "model": self.model,
-            "temperature": 0,
-            "response_format": _RESPONSE_SCHEMA,
-            "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": user_content},
-            ],
-        }
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
         url = f"{self.base_url}/chat/completions"
 
-        try:
+        async def _post_completion(content: Any) -> httpx.Response:
+            req_payload = {
+                "model": self.model,
+                "temperature": 0,
+                "response_format": _RESPONSE_SCHEMA,
+                "messages": [
+                    {"role": "system", "content": _SYSTEM_PROMPT},
+                    {"role": "user", "content": content},
+                ],
+            }
             if self._http_client is not None:
-                resp = await self._http_client.post(url, json=payload, headers=headers)
-            else:
-                async with httpx.AsyncClient(timeout=30.0) as client:
-                    resp = await client.post(url, json=payload, headers=headers)
+                return await self._http_client.post(url, json=req_payload, headers=headers)
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                return await client.post(url, json=req_payload, headers=headers)
+
+        try:
+            resp = await _post_completion(user_content)
+            # Text-only models reject multimodal image_url blocks with 400/422;
+            # fall back gracefully to the text-only prompt so captions still succeed.
+            if image_data_urls and resp.status_code in (400, 422):
+                resp = await _post_completion(user_prompt)
         except httpx.HTTPError as exc:
             raise LLMParserError(f"OpenAI request failed: {exc}") from exc
 
