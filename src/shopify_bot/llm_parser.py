@@ -154,12 +154,17 @@ Rules:
    says digital / no shipping, set `requires_shipping=false`.
 4. Normalize weight units to "g", "kg", "lb", or "oz" (e.g. "400 grams" -> weight=400,
    weight_unit="g").
-5. If action is "create" and the product title or selling price is completely missing, set a short
-   helpful `clarification` message asking for the missing field.
+5. Set `clarification` ONLY when essential info for the chosen action is missing (e.g. missing
+   title or price on "create", or missing product name/ID on "update"/"set_status"/inventory).
+   Otherwise ALWAYS set `clarification` to null.
 6. If the seller didn't provide a description on "create", write a concise 1-sentence clean
    product description from the provided attributes.
 7. Never invent a `product_id` unless the seller explicitly wrote a numeric Shopify ID. Otherwise
    put the product name in `product_query`.
+8. When the seller mentions a specific size/color/SKU alongside a product name (e.g.
+   "Sold 2 Purple Cotton Kurta M offline" or "Update Blue Linen Shirt L price to 2499"), put ONLY
+   the product name in `product_query` ("Purple Cotton Kurta") and put the variant in
+   `variant_query` ("M" / "L").
 """
 
 _RESPONSE_SCHEMA: dict[str, Any] = {
