@@ -30,6 +30,7 @@ def _make_settings(
         whatsapp_allowed_senders=allowed_senders,
         shopify_store_domain="demo-store.myshopify.com",
         shopify_access_token="shpat_token",
+        openai_api_key="",
     )
 
 

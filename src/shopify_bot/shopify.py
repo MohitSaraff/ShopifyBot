@@ -98,6 +98,7 @@ class ShopifyClient:
         self._base_retry_delay = base_retry_delay
         self._cached_token: str = ""
         self._token_expires_at: float = 0.0
+        self._primary_location_id: int | None = None
 
     def _compute_backoff(self, attempt: int, response: httpx.Response | None = None) -> float:
         if response is not None:
@@ -237,11 +238,318 @@ class ShopifyClient:
             )
         return resp
 
+    async def graphql(
+        self,
+        query: str,
+        variables: dict[str, Any] | None = None,
+        *,
+        idempotent: bool = True,
+    ) -> dict[str, Any]:
+        """Execute a Shopify Admin GraphQL query or mutation."""
+        payload: dict[str, Any] = {"query": query}
+        if variables:
+            payload["variables"] = variables
+        resp = await self._request("POST", "/graphql.json", json=payload, idempotent=idempotent)
+        if resp.is_error:
+            raise ShopifyError(f"Shopify GraphQL failed ({resp.status_code}): {resp.text}")
+        body = resp.json()
+        errors = body.get("errors")
+        if errors:
+            raise ShopifyError(f"Shopify GraphQL errors: {errors}")
+        return dict(body.get("data") or {})
+
     async def get_product(self, product_id: int) -> ShopifyProduct:
         """Fetch an existing product via GET /admin/api/{version}/products/{product_id}.json."""
         resp = await self._request("GET", f"/products/{product_id}.json")
         if resp.is_error:
             raise ShopifyError(f"Shopify get_product failed ({resp.status_code}): {resp.text}")
+        return self._to_product(resp.json())
+
+    async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+        """Search products by title or SKU using Shopify Admin GraphQL."""
+        gql = """
+        query SearchProducts($query: String!, $first: Int!) {
+          products(first: $first, query: $query) {
+            edges {
+              node {
+                legacyResourceId
+                title
+                handle
+                status
+                variants(first: 50) {
+                  edges {
+                    node {
+                      legacyResourceId
+                      title
+                      price
+                      compareAtPrice
+                      sku
+                      inventoryQuantity
+                      inventoryItem {
+                        legacyResourceId
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        """
+        data = await self.graphql(gql, {"query": query, "first": limit}, idempotent=True)
+        edges = ((data.get("products") or {}).get("edges")) or []
+        results: list[ShopifyProduct] = []
+        for edge in edges:
+            node = edge.get("node") or {}
+            raw_id = node.get("legacyResourceId")
+            if not raw_id:
+                continue
+            pid = int(raw_id)
+            handle = str(node.get("handle") or "")
+            variants = []
+            for v_edge in ((node.get("variants") or {}).get("edges")) or []:
+                v = v_edge.get("node") or {}
+                inv_item = v.get("inventoryItem") or {}
+                variants.append(
+                    {
+                        "id": int(v["legacyResourceId"]) if v.get("legacyResourceId") else None,
+                        "title": v.get("title") or "Default Title",
+                        "price": v.get("price"),
+                        "compare_at_price": v.get("compareAtPrice"),
+                        "sku": v.get("sku"),
+                        "inventory_quantity": v.get("inventoryQuantity"),
+                        "inventory_item_id": (
+                            int(inv_item["legacyResourceId"])
+                            if inv_item.get("legacyResourceId")
+                            else None
+                        ),
+                    }
+                )
+            admin_url = f"https://{self.store_domain}/admin/products/{pid}"
+            storefront_url = (
+                f"https://{self.store_domain}/products/{handle}" if handle else admin_url
+            )
+            results.append(
+                ShopifyProduct(
+                    id=pid,
+                    title=str(node.get("title") or ""),
+                    handle=handle,
+                    admin_url=admin_url,
+                    storefront_url=storefront_url,
+                    raw={
+                        "id": pid,
+                        "title": node.get("title") or "",
+                        "handle": handle,
+                        "status": str(node.get("status") or "").lower(),
+                        "variants": variants,
+                    },
+                )
+            )
+        return results
+
+    async def get_primary_location_id(self) -> int:
+        """Fetch and cache the store's primary active Shopify fulfillment location ID."""
+        if self._primary_location_id is not None:
+            return self._primary_location_id
+        resp = await self._request("GET", "/locations.json")
+        if resp.is_error:
+            raise ShopifyError(f"Shopify get_locations failed ({resp.status_code}): {resp.text}")
+        locations = resp.json().get("locations") or []
+        active = [loc for loc in locations if loc.get("active", True)]
+        chosen = active[0] if active else (locations[0] if locations else None)
+        if not chosen or "id" not in chosen:
+            raise ShopifyError("No Shopify fulfillment locations found for this store")
+        self._primary_location_id = int(chosen["id"])
+        return self._primary_location_id
+
+    async def set_inventory_level(
+        self,
+        inventory_item_id: int,
+        available: int,
+        *,
+        location_id: int | None = None,
+    ) -> int:
+        """Set exact available stock via POST /admin/api/{version}/inventory_levels/set.json."""
+        loc_id = location_id if location_id is not None else await self.get_primary_location_id()
+        resp = await self._request(
+            "POST",
+            "/inventory_levels/set.json",
+            json={
+                "location_id": loc_id,
+                "inventory_item_id": inventory_item_id,
+                "available": available,
+            },
+            idempotent=True,
+        )
+        if resp.is_error:
+            raise ShopifyError(
+                f"Shopify set_inventory_level failed ({resp.status_code}): {resp.text}"
+            )
+        level = resp.json().get("inventory_level") or {}
+        return int(level.get("available", available))
+
+    async def adjust_inventory_level(
+        self,
+        inventory_item_id: int,
+        adjustment: int,
+        *,
+        location_id: int | None = None,
+    ) -> int:
+        """Adjust available stock via POST /admin/api/{version}/inventory_levels/adjust.json."""
+        loc_id = location_id if location_id is not None else await self.get_primary_location_id()
+        resp = await self._request(
+            "POST",
+            "/inventory_levels/adjust.json",
+            json={
+                "location_id": loc_id,
+                "inventory_item_id": inventory_item_id,
+                "available_adjustment": adjustment,
+            },
+            idempotent=False,
+        )
+        if resp.is_error:
+            raise ShopifyError(
+                f"Shopify adjust_inventory_level failed ({resp.status_code}): {resp.text}"
+            )
+        level = resp.json().get("inventory_level") or {}
+        return int(level.get("available", 0))
+
+    async def add_product_to_collections(
+        self, product_id: int, collection_names: list[str]
+    ) -> list[str]:
+        """Attach a product to existing (or newly created) custom collections by title."""
+        cleaned = [name.strip() for name in collection_names if name and name.strip()]
+        if not cleaned:
+            return []
+
+        resp = await self._request("GET", "/custom_collections.json?limit=250")
+        if resp.is_error:
+            raise ShopifyError(
+                f"Shopify list custom collections failed ({resp.status_code}): {resp.text}"
+            )
+        existing = resp.json().get("custom_collections") or []
+        by_lower = {str(c.get("title", "")).strip().lower(): c for c in existing if c.get("id")}
+
+        linked: list[str] = []
+        for name in cleaned:
+            col = by_lower.get(name.lower())
+            if col is None:
+                create_resp = await self._request(
+                    "POST",
+                    "/custom_collections.json",
+                    json={"custom_collection": {"title": name}},
+                    idempotent=False,
+                )
+                if create_resp.is_error:
+                    raise ShopifyError(
+                        f"Shopify create collection '{name}' failed ({create_resp.status_code}): "
+                        f"{create_resp.text}"
+                    )
+                col = create_resp.json().get("custom_collection") or {}
+                if col.get("id"):
+                    by_lower[name.lower()] = col
+
+            col_id = col.get("id")
+            if not col_id:
+                continue
+            collect_resp = await self._request(
+                "POST",
+                "/collects.json",
+                json={"collect": {"product_id": product_id, "collection_id": int(col_id)}},
+                idempotent=True,
+            )
+            # 422 "already exists in this collection" is safe to treat as linked
+            if collect_resp.is_error and collect_resp.status_code != 422:
+                raise ShopifyError(
+                    f"Shopify add to collection '{name}' failed ({collect_resp.status_code}): "
+                    f"{collect_resp.text}"
+                )
+            linked.append(str(col.get("title") or name))
+        return linked
+
+    async def assign_shipping_profile(
+        self, variant_ids: list[int], profile_name: str
+    ) -> tuple[str | None, list[str]]:
+        """Assign product variants to a Shopify Delivery Profile matched by name.
+
+        Returns ``(matched_profile_name, available_profile_names)``.
+        """
+        target = profile_name.strip().lower()
+        if not target or not variant_ids:
+            return None, []
+
+        list_gql = """
+        query DeliveryProfiles {
+          deliveryProfiles(first: 25) {
+            edges {
+              node {
+                id
+                name
+              }
+            }
+          }
+        }
+        """
+        data = await self.graphql(list_gql, idempotent=True)
+        edges = ((data.get("deliveryProfiles") or {}).get("edges")) or []
+        profiles = [
+            (str(edge["node"]["id"]), str(edge["node"]["name"]))
+            for edge in edges
+            if edge.get("node", {}).get("id")
+        ]
+        available_names = [name for _, name in profiles]
+
+        matched: tuple[str, str] | None = None
+        for prof_id, name in profiles:
+            if name.strip().lower() == target:
+                matched = (prof_id, name)
+                break
+        if matched is None:
+            for prof_id, name in profiles:
+                if target in name.strip().lower() or name.strip().lower() in target:
+                    matched = (prof_id, name)
+                    break
+
+        if matched is None:
+            return None, available_names
+
+        prof_id, matched_name = matched
+        variant_gids = [f"gid://shopify/ProductVariant/{vid}" for vid in variant_ids]
+        update_gql = """
+        mutation AssignShippingProfile($id: ID!, $profile: DeliveryProfileInput!) {
+          deliveryProfileUpdate(id: $id, profile: $profile) {
+            profile {
+              id
+              name
+            }
+            userErrors {
+              field
+              message
+            }
+          }
+        }
+        """
+        res = await self.graphql(
+            update_gql,
+            {"id": prof_id, "profile": {"variantsToAssociate": variant_gids}},
+            idempotent=True,
+        )
+        user_errors = ((res.get("deliveryProfileUpdate") or {}).get("userErrors")) or []
+        if user_errors:
+            raise ShopifyError(f"Shopify deliveryProfileUpdate failed: {user_errors}")
+        return matched_name, available_names
+
+    async def set_product_status(self, product_id: int, status: str) -> ShopifyProduct:
+        """Update a product's status ('active', 'draft', or 'archived')."""
+        resp = await self._request(
+            "PUT",
+            f"/products/{product_id}.json",
+            json={"product": {"id": product_id, "status": status}},
+        )
+        if resp.is_error:
+            raise ShopifyError(
+                f"Shopify set_product_status failed ({resp.status_code}): {resp.text}"
+            )
         return self._to_product(resp.json())
 
     async def create_product(
@@ -251,6 +559,11 @@ class ShopifyClient:
         body_html: str,
         variants: list[dict[str, Any]],
         images: list[dict[str, Any]] | None = None,
+        options: list[dict[str, Any]] | None = None,
+        vendor: str | None = None,
+        product_type: str | None = None,
+        tags: list[str] | None = None,
+        status: str | None = None,
     ) -> ShopifyProduct:
         """Create a product via POST /admin/api/{version}/products.json."""
         product_payload: dict[str, Any] = {
@@ -260,6 +573,16 @@ class ShopifyClient:
         }
         if images:
             product_payload["images"] = images
+        if options:
+            product_payload["options"] = options
+        if vendor:
+            product_payload["vendor"] = vendor
+        if product_type:
+            product_payload["product_type"] = product_type
+        if tags:
+            product_payload["tags"] = ", ".join(tags)
+        if status:
+            product_payload["status"] = status
 
         resp = await self._request(
             "POST", "/products.json", json={"product": product_payload}, idempotent=False
@@ -272,10 +595,14 @@ class ShopifyClient:
         self,
         product_id: int,
         *,
-        title: str,
-        body_html: str,
-        variants: list[dict[str, Any]],
+        title: str | None = None,
+        body_html: str | None = None,
+        variants: list[dict[str, Any]] | None = None,
         images: list[dict[str, Any]] | None = None,
+        vendor: str | None = None,
+        product_type: str | None = None,
+        tags: list[str] | None = None,
+        status: str | None = None,
     ) -> ShopifyProduct:
         """Update a product via PUT /admin/api/{version}/products/{product_id}.json.
 
@@ -287,21 +614,28 @@ class ShopifyClient:
             existing = await self.get_product(product_id)
             existing_variants = existing.raw.get("variants") or []
             if existing_variants:
-                new_price = variants[0].get("price")
+                patch = {k: v for k, v in variants[0].items() if v is not None}
                 resolved_variants = [
-                    {"id": v["id"], **({"price": new_price} if new_price is not None else {})}
-                    for v in existing_variants
-                    if "id" in v
+                    {"id": v["id"], **patch} for v in existing_variants if "id" in v
                 ]
 
-        product_payload: dict[str, Any] = {
-            "id": product_id,
-            "title": title,
-            "body_html": body_html,
-            "variants": resolved_variants,
-        }
+        product_payload: dict[str, Any] = {"id": product_id}
+        if title is not None:
+            product_payload["title"] = title
+        if body_html is not None:
+            product_payload["body_html"] = body_html
+        if resolved_variants:
+            product_payload["variants"] = resolved_variants
         if images:
             product_payload["images"] = images
+        if vendor is not None:
+            product_payload["vendor"] = vendor
+        if product_type is not None:
+            product_payload["product_type"] = product_type
+        if tags is not None:
+            product_payload["tags"] = ", ".join(tags)
+        if status is not None:
+            product_payload["status"] = status
 
         resp = await self._request(
             "PUT", f"/products/{product_id}.json", json={"product": product_payload}

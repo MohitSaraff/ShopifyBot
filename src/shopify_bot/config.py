@@ -78,6 +78,12 @@ class Settings(BaseSettings):
     max_concurrent_uploads: int = 3
     dedup_ttl_seconds: int = 3600
     dedup_max_entries: int = 10000
+    media_batch_window_seconds: int = 120
+
+    # Optional OpenAI natural-language command parsing
+    openai_api_key: str = ""
+    openai_model: str = "gpt-4o-mini"
+    openai_base_url: str = "https://api.openai.com/v1"
 
     host: str = "0.0.0.0"
     port: int = 8000
@@ -97,7 +103,12 @@ class Settings(BaseSettings):
     def normalize_store_domain(cls, value: str) -> str:
         return normalize_domain(value)
 
-    @field_validator("max_concurrent_uploads", "dedup_ttl_seconds", "dedup_max_entries")
+    @field_validator(
+        "max_concurrent_uploads",
+        "dedup_ttl_seconds",
+        "dedup_max_entries",
+        "media_batch_window_seconds",
+    )
     @classmethod
     def require_positive_int(cls, value: int) -> int:
         if value < 1:
@@ -110,6 +121,11 @@ class Settings(BaseSettings):
         self.shopify_client_id = self.shopify_client_id.strip()
         self.shopify_client_secret = self.shopify_client_secret.strip()
         self.merchants_json = self.merchants_json.strip()
+        self.openai_api_key = self.openai_api_key.strip()
+        self.openai_model = self.openai_model.strip() or "gpt-4o-mini"
+        self.openai_base_url = (self.openai_base_url.strip() or "https://api.openai.com/v1").rstrip(
+            "/"
+        )
 
         merchant_map: dict[str, MerchantConfig] = {}
 

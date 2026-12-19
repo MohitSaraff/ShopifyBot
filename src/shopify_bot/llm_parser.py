@@ -1,0 +1,329 @@
+"""Natural-language WhatsApp command parser backed by OpenAI structured outputs."""
+
+import json
+import logging
+from typing import Any, Literal
+
+import httpx
+from pydantic import BaseModel, Field, field_validator
+
+from shopify_bot.parser import ParseError, ProductCommand, _parse_price
+
+logger = logging.getLogger(__name__)
+
+ActionType = Literal[
+    "create",
+    "update",
+    "set_inventory",
+    "adjust_inventory",
+    "get_inventory",
+    "set_status",
+    "help",
+]
+ProductStatus = Literal["active", "draft", "archived"]
+WeightUnit = Literal["g", "kg", "lb", "oz"]
+
+NATURAL_USAGE_HELP = (
+    "You can message naturally or use the quick format:\n\n"
+    "Create a product (attach 1 or more photos):\n"
+    "• Purple Cotton Kurta, ₹2,999 (MRP 3,999), sizes S/M/L 10 each, Men's Ethnic, 400g\n"
+    "• Or quick format: Name | Price | Description\n\n"
+    "Manage existing products & stock:\n"
+    "• Update Purple Kurta price to 2499\n"
+    "• Set Purple Kurta M stock to 15\n"
+    "• Add 10 stock to Blue Linen Shirt\n"
+    "• Sold 2 Purple Kurta L\n"
+    "• Stock of Purple Kurta?\n"
+    "• Hide / draft / archive Purple Kurta\n"
+    "• Ship Purple Kurta via India Only profile"
+)
+
+
+class LLMParserError(RuntimeError):
+    """Raised when OpenAI command parsing fails."""
+
+
+class VariantSpec(BaseModel):
+    """Specification for a single Shopify product variant."""
+
+    option1: str | None = None
+    option2: str | None = None
+    price: str | None = None
+    compare_at_price: str | None = None
+    sku: str | None = None
+    inventory_quantity: int | None = None
+    weight: float | None = None
+    weight_unit: WeightUnit | None = None
+    requires_shipping: bool | None = None
+
+    @field_validator("price", "compare_at_price", mode="before")
+    @classmethod
+    def normalize_optional_price(cls, value: Any) -> str | None:
+        if value is None or str(value).strip() == "":
+            return None
+        try:
+            return _parse_price(str(value))
+        except ParseError:
+            return None
+
+
+class SellerCommand(BaseModel):
+    """Structured real-world Shopify catalog & inventory command."""
+
+    action: ActionType
+    product_id: int | None = None
+    product_query: str | None = None
+    title: str | None = None
+    description: str | None = None
+    price: str | None = None
+    compare_at_price: str | None = None
+    vendor: str | None = None
+    product_type: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    collections: list[str] = Field(default_factory=list)
+    status: ProductStatus | None = None
+    options: list[str] = Field(default_factory=list)
+    variants: list[VariantSpec] = Field(default_factory=list)
+    inventory_quantity: int | None = None
+    inventory_delta: int | None = None
+    variant_query: str | None = None
+    weight: float | None = None
+    weight_unit: WeightUnit | None = None
+    requires_shipping: bool | None = None
+    shipping_profile: str | None = None
+    clarification: str | None = None
+
+    @field_validator("price", "compare_at_price", mode="before")
+    @classmethod
+    def normalize_optional_price(cls, value: Any) -> str | None:
+        if value is None or str(value).strip() == "":
+            return None
+        try:
+            return _parse_price(str(value))
+        except ParseError:
+            return None
+
+
+def command_from_structured(cmd: ProductCommand) -> SellerCommand:
+    """Convert a legacy pipe-parsed ProductCommand into a SellerCommand."""
+    return SellerCommand(
+        action=cmd.action,
+        product_id=cmd.product_id,
+        title=cmd.title,
+        price=cmd.price,
+        description=cmd.description,
+    )
+
+
+def is_legacy_pipe_format(text: str | None) -> bool:
+    """Return True when the caption clearly uses the legacy '|' delimited format."""
+    if not text:
+        return False
+    return text.count("|") >= 2
+
+
+_SYSTEM_PROMPT = """You are a Shopify store & inventory assistant parsing WhatsApp messages from
+e-commerce sellers into structured JSON commands.
+
+Choose the best `action`:
+- "create": Seller is adding a new product (usually with photo(s), name, price, optional
+  MRP/compare_at_price, sizes/colors/variants, stock quantities, collections, tags, weight,
+  shipping profile, status).
+- "update": Seller is editing an existing product's title, price, MRP/compare_at_price,
+  description, tags, collections, weight, or shipping profile (by product_id or product_query
+  name/SKU).
+- "set_inventory": Seller wants to set an exact stock count (e.g. "set Blue Shirt M stock to 15",
+  "mark Red Saree out of stock" -> inventory_quantity=0).
+- "adjust_inventory": Seller wants to add or subtract stock (e.g. "add 10 to Purple Kurta L" ->
+  inventory_delta=10, "sold 2 Blue Shirt M offline" -> inventory_delta=-2).
+- "get_inventory": Seller is asking how much stock is left or checking a product
+  (e.g. "stock of Purple Kurta?", "how many Blue Shirts left?").
+- "set_status": Seller wants to publish, unpublish/hide/draft, or archive a product
+  (status="active"|"draft"|"archived").
+- "help": Greeting ("hi", "hello", "help") or message with no clear Shopify intent.
+
+Rules:
+1. Extract numeric prices as plain strings with 2 decimals (strip currency symbols & commas).
+   Put MRP / original strikethrough price in `compare_at_price` and selling price in `price`.
+2. When sizes/colors are given (e.g. "sizes S, M, L 10 each" or "S:5, M:10, L:8"), set `options`
+   (e.g. ["Size"]) and create one `variants` entry per variant with `option1`, `price` (inherit
+   product price if not per-variant), and `inventory_quantity`.
+3. For shipping regions / delivery profiles (e.g. "ship India only", "use international shipping",
+   "heavy item shipping"), put the requested region/profile name in `shipping_profile`. If seller
+   says digital / no shipping, set `requires_shipping=false`.
+4. Normalize weight units to "g", "kg", "lb", or "oz" (e.g. "400 grams" -> weight=400,
+   weight_unit="g").
+5. If action is "create" and the product title or selling price is completely missing, set a short
+   helpful `clarification` message asking for the missing field.
+6. If the seller didn't provide a description on "create", write a concise 1-sentence clean
+   product description from the provided attributes.
+7. Never invent a `product_id` unless the seller explicitly wrote a numeric Shopify ID. Otherwise
+   put the product name in `product_query`.
+"""
+
+_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "shopify_seller_command",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "create",
+                        "update",
+                        "set_inventory",
+                        "adjust_inventory",
+                        "get_inventory",
+                        "set_status",
+                        "help",
+                    ],
+                },
+                "product_id": {"type": ["integer", "null"]},
+                "product_query": {"type": ["string", "null"]},
+                "title": {"type": ["string", "null"]},
+                "description": {"type": ["string", "null"]},
+                "price": {"type": ["string", "null"]},
+                "compare_at_price": {"type": ["string", "null"]},
+                "vendor": {"type": ["string", "null"]},
+                "product_type": {"type": ["string", "null"]},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "collections": {"type": "array", "items": {"type": "string"}},
+                "status": {
+                    "type": ["string", "null"],
+                    "enum": ["active", "draft", "archived", None],
+                },
+                "options": {"type": "array", "items": {"type": "string"}},
+                "variants": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "option1": {"type": ["string", "null"]},
+                            "option2": {"type": ["string", "null"]},
+                            "price": {"type": ["string", "null"]},
+                            "compare_at_price": {"type": ["string", "null"]},
+                            "sku": {"type": ["string", "null"]},
+                            "inventory_quantity": {"type": ["integer", "null"]},
+                            "weight": {"type": ["number", "null"]},
+                            "weight_unit": {
+                                "type": ["string", "null"],
+                                "enum": ["g", "kg", "lb", "oz", None],
+                            },
+                            "requires_shipping": {"type": ["boolean", "null"]},
+                        },
+                        "required": [
+                            "option1",
+                            "option2",
+                            "price",
+                            "compare_at_price",
+                            "sku",
+                            "inventory_quantity",
+                            "weight",
+                            "weight_unit",
+                            "requires_shipping",
+                        ],
+                    },
+                },
+                "inventory_quantity": {"type": ["integer", "null"]},
+                "inventory_delta": {"type": ["integer", "null"]},
+                "variant_query": {"type": ["string", "null"]},
+                "weight": {"type": ["number", "null"]},
+                "weight_unit": {
+                    "type": ["string", "null"],
+                    "enum": ["g", "kg", "lb", "oz", None],
+                },
+                "requires_shipping": {"type": ["boolean", "null"]},
+                "shipping_profile": {"type": ["string", "null"]},
+                "clarification": {"type": ["string", "null"]},
+            },
+            "required": [
+                "action",
+                "product_id",
+                "product_query",
+                "title",
+                "description",
+                "price",
+                "compare_at_price",
+                "vendor",
+                "product_type",
+                "tags",
+                "collections",
+                "status",
+                "options",
+                "variants",
+                "inventory_quantity",
+                "inventory_delta",
+                "variant_query",
+                "weight",
+                "weight_unit",
+                "requires_shipping",
+                "shipping_profile",
+                "clarification",
+            ],
+        },
+    },
+}
+
+
+class OpenAICommandParser:
+    """Async OpenAI Chat Completions parser using strict JSON Schema structured outputs."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = "gpt-4o-mini",
+        base_url: str = "https://api.openai.com/v1",
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.api_key = api_key.strip()
+        self.model = model.strip() or "gpt-4o-mini"
+        self.base_url = base_url.rstrip("/")
+        self._http_client = http_client
+
+    async def parse(self, text: str, *, has_image: bool = False) -> SellerCommand:
+        """Parse a seller's natural-language WhatsApp message into a SellerCommand."""
+        if not text or not text.strip():
+            return SellerCommand(action="help")
+
+        photo_flag = "yes" if has_image else "no"
+        user_prompt = f"Has attached product photo(s): {photo_flag}\nMessage:\n{text.strip()}"
+        payload = {
+            "model": self.model,
+            "temperature": 0,
+            "response_format": _RESPONSE_SCHEMA,
+            "messages": [
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        url = f"{self.base_url}/chat/completions"
+
+        try:
+            if self._http_client is not None:
+                resp = await self._http_client.post(url, json=payload, headers=headers)
+            else:
+                async with httpx.AsyncClient(timeout=30.0) as client:
+                    resp = await client.post(url, json=payload, headers=headers)
+        except httpx.HTTPError as exc:
+            raise LLMParserError(f"OpenAI request failed: {exc}") from exc
+
+        if resp.is_error:
+            raise LLMParserError(f"OpenAI API error ({resp.status_code}): {resp.text}")
+
+        data = resp.json()
+        try:
+            content = data["choices"][0]["message"]["content"]
+            parsed = json.loads(content)
+            return SellerCommand.model_validate(parsed)
+        except (KeyError, IndexError, TypeError, json.JSONDecodeError, ValueError) as exc:
+            raise LLMParserError(f"Unexpected OpenAI structured response: {exc}") from exc

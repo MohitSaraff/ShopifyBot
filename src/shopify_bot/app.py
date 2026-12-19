@@ -1,4 +1,4 @@
-"""FastAPI webhook server for Meta WhatsApp Cloud API -> Shopify Admin REST API."""
+"""FastAPI webhook server for Meta WhatsApp Cloud API -> Shopify Admin API."""
 
 import asyncio
 import hmac
@@ -14,10 +14,19 @@ from fastapi.responses import PlainTextResponse
 from pydantic import ValidationError
 
 from shopify_bot.config import MerchantConfig, Settings, get_settings, normalize_phone
+from shopify_bot.llm_parser import (
+    NATURAL_USAGE_HELP,
+    LLMParserError,
+    OpenAICommandParser,
+    SellerCommand,
+    command_from_structured,
+    is_legacy_pipe_format,
+)
 from shopify_bot.parser import USAGE_HELP, ParseError, parse_product_caption
 from shopify_bot.shopify import (
     ShopifyClient,
     ShopifyError,
+    ShopifyProduct,
     build_image_attachment,
     description_to_html,
 )
@@ -57,6 +66,41 @@ class MessageDeduplicator:
         return True
 
 
+class PendingImageBuffer:
+    """Per-sender TTL buffer of captionless photo media IDs for multi-photo product uploads."""
+
+    def __init__(self, *, ttl_seconds: int = 120, max_per_sender: int = 10) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._max_per_sender = max_per_sender
+        self._buffers: dict[str, list[tuple[str, float]]] = {}
+
+    def _prune_sender(self, sender: str, now: float) -> list[tuple[str, float]]:
+        cutoff = now - self._ttl_seconds
+        entries = [(mid, ts) for mid, ts in self._buffers.get(sender, []) if ts > cutoff]
+        if entries:
+            self._buffers[sender] = entries
+        else:
+            self._buffers.pop(sender, None)
+        return entries
+
+    def add(self, sender: str, media_id: str) -> int:
+        now = time.monotonic()
+        entries = self._prune_sender(sender, now)
+        entries.append((media_id, now))
+        if len(entries) > self._max_per_sender:
+            entries = entries[-self._max_per_sender :]
+        self._buffers[sender] = entries
+        return len(entries)
+
+    def peek_count(self, sender: str) -> int:
+        return len(self._prune_sender(sender, time.monotonic()))
+
+    def pop_all(self, sender: str) -> list[str]:
+        entries = self._prune_sender(sender, time.monotonic())
+        self._buffers.pop(sender, None)
+        return [mid for mid, _ in entries]
+
+
 def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """Extract incoming WhatsApp message objects from a Meta webhook payload."""
     messages: list[dict[str, Any]] = []
@@ -78,50 +122,285 @@ async def _safe_reply(whatsapp: WhatsAppClient, to: str, body: str) -> None:
         logger.exception("Failed to send WhatsApp reply to %s", to)
 
 
+def _match_variant(
+    variants: list[dict[str, Any]], variant_query: str | None
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Select the target variant from a product's variants list.
+
+    Returns ``(matched_variant, error_message)``.
+    """
+    if not variants:
+        return None, "This product has no variants."
+    if not variant_query:
+        if len(variants) == 1:
+            return variants[0], None
+        names = ", ".join(str(v.get("title") or "Default") for v in variants)
+        return None, f"Please specify which variant ({names})."
+
+    q = variant_query.strip().lower()
+    for v in variants:
+        title = str(v.get("title") or "").strip().lower()
+        sku = str(v.get("sku") or "").strip().lower()
+        if title == q or (sku and sku == q):
+            return v, None
+    partial = [
+        v
+        for v in variants
+        if q in str(v.get("title") or "").strip().lower()
+        or (v.get("sku") and q in str(v.get("sku")).strip().lower())
+    ]
+    if len(partial) == 1:
+        return partial[0], None
+    names = ", ".join(str(v.get("title") or "Default") for v in variants)
+    return None, f"Could not uniquely match variant '{variant_query}'. Available: {names}"
+
+
+async def _resolve_product(
+    shopify: ShopifyClient,
+    command: SellerCommand,
+) -> tuple[ShopifyProduct | None, str | None]:
+    """Locate a Shopify product by explicit product_id or fuzzy product_query."""
+    if command.product_id is not None:
+        return await shopify.get_product(command.product_id), None
+
+    query = (command.product_query or command.title or "").strip()
+    if not query:
+        return None, "Please include the product name or Shopify product ID."
+
+    matches = await shopify.search_products(query, limit=5)
+    if not matches:
+        return None, f"No product found matching '{query}'."
+    if len(matches) == 1:
+        return matches[0], None
+
+    exact = [p for p in matches if p.title.strip().lower() == query.lower()]
+    if len(exact) == 1:
+        return exact[0], None
+
+    lines = [f"Found multiple products matching '{query}'. Reply with the exact name or ID:"]
+    for p in matches:
+        lines.append(f"• {p.title} (ID: {p.id})")
+    return None, "\n".join(lines)
+
+
+def _build_create_variants_and_options(
+    command: SellerCommand,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None, list[int | None]]:
+    """Build Shopify REST variants, options, and desired initial stock quantities."""
+    desired_quantities: list[int | None] = []
+
+    if command.variants:
+        variants_payload: list[dict[str, Any]] = []
+        for spec in command.variants:
+            v: dict[str, Any] = {}
+            price = spec.price or command.price
+            if price is not None:
+                v["price"] = price
+            compare_at = spec.compare_at_price or command.compare_at_price
+            if compare_at is not None:
+                v["compare_at_price"] = compare_at
+            if spec.option1:
+                v["option1"] = spec.option1
+            if spec.option2:
+                v["option2"] = spec.option2
+            if spec.sku:
+                v["sku"] = spec.sku
+            weight = spec.weight if spec.weight is not None else command.weight
+            weight_unit = spec.weight_unit or command.weight_unit
+            if weight is not None:
+                v["weight"] = weight
+                v["weight_unit"] = weight_unit or "g"
+            req_ship = (
+                spec.requires_shipping
+                if spec.requires_shipping is not None
+                else command.requires_shipping
+            )
+            if req_ship is not None:
+                v["requires_shipping"] = req_ship
+            qty = (
+                spec.inventory_quantity
+                if spec.inventory_quantity is not None
+                else command.inventory_quantity
+            )
+            if qty is not None:
+                v["inventory_management"] = "shopify"
+            desired_quantities.append(qty)
+            variants_payload.append(v)
+
+        options_payload: list[dict[str, Any]] | None = None
+        if command.options:
+            options_payload = [{"name": opt} for opt in command.options]
+        else:
+            inferred: list[dict[str, Any]] = []
+            if any(spec.option1 for spec in command.variants):
+                inferred.append({"name": "Option 1"})
+            if any(spec.option2 for spec in command.variants):
+                inferred.append({"name": "Option 2"})
+            options_payload = inferred or None
+        return variants_payload, options_payload, desired_quantities
+
+    single: dict[str, Any] = {"price": command.price}
+    if command.compare_at_price is not None:
+        single["compare_at_price"] = command.compare_at_price
+    if command.weight is not None:
+        single["weight"] = command.weight
+        single["weight_unit"] = command.weight_unit or "g"
+    if command.requires_shipping is not None:
+        single["requires_shipping"] = command.requires_shipping
+    if command.inventory_quantity is not None:
+        single["inventory_management"] = "shopify"
+    desired_quantities.append(command.inventory_quantity)
+    return [single], None, desired_quantities
+
+
+async def _download_media_attachments(
+    whatsapp: WhatsAppClient, media_ids: list[str]
+) -> list[dict[str, str]]:
+    images: list[dict[str, str]] = []
+    for media_id in media_ids:
+        media = await whatsapp.download_media(media_id)
+        images.append(build_image_attachment(media.content, filename=media.filename))
+    return images
+
+
 async def process_whatsapp_message(
     message: dict[str, Any],
     whatsapp: WhatsAppClient,
     shopify: ShopifyClient,
     semaphore: asyncio.Semaphore | None = None,
+    llm_parser: OpenAICommandParser | None = None,
+    image_buffer: PendingImageBuffer | None = None,
 ) -> None:
     """Handle one incoming WhatsApp message end-to-end without aborting batch siblings."""
     try:
         if semaphore is not None:
             async with semaphore:
-                await _process_whatsapp_message_inner(message, whatsapp, shopify)
+                await _process_whatsapp_message_inner(
+                    message,
+                    whatsapp,
+                    shopify,
+                    llm_parser=llm_parser,
+                    image_buffer=image_buffer,
+                )
             return
-        await _process_whatsapp_message_inner(message, whatsapp, shopify)
+        await _process_whatsapp_message_inner(
+            message,
+            whatsapp,
+            shopify,
+            llm_parser=llm_parser,
+            image_buffer=image_buffer,
+        )
     except Exception:
         logger.exception("Unhandled error while processing WhatsApp message %s", message.get("id"))
+
+
+async def _parse_incoming_command(
+    text: str | None,
+    *,
+    has_image: bool,
+    llm_parser: OpenAICommandParser | None,
+) -> SellerCommand:
+    """Parse caption/text using deterministic pipe format first, then optional OpenAI parser."""
+    if is_legacy_pipe_format(text):
+        return command_from_structured(parse_product_caption(text))
+    if llm_parser is not None:
+        return await llm_parser.parse(text or "", has_image=has_image)
+    return command_from_structured(parse_product_caption(text))
 
 
 async def _process_whatsapp_message_inner(
     message: dict[str, Any],
     whatsapp: WhatsAppClient,
     shopify: ShopifyClient,
+    *,
+    llm_parser: OpenAICommandParser | None = None,
+    image_buffer: PendingImageBuffer | None = None,
 ) -> None:
     sender = str(message["from"])
     msg_type = message.get("type")
-    images: list[dict[str, str]] | None = None
+    usage_text = NATURAL_USAGE_HELP if llm_parser is not None else USAGE_HELP
+
+    raw_text: str | None = None
+    current_media_id: str | None = None
 
     if msg_type == "image":
         image_obj = message.get("image") or {}
-        caption = image_obj.get("caption")
-        media_id = image_obj.get("id")
-        try:
-            command = parse_product_caption(caption)
-        except ParseError as exc:
-            await _safe_reply(whatsapp, sender, str(exc))
-            return
-
-        if not media_id:
+        raw_text = image_obj.get("caption")
+        current_media_id = image_obj.get("id")
+        if not current_media_id:
             await _safe_reply(
                 whatsapp, sender, "Could not read the attached image ID. Please try again."
             )
             return
+        # Captionless photo: buffer for multi-photo product upload
+        if (not raw_text or not raw_text.strip()) and image_buffer is not None:
+            count = image_buffer.add(sender, str(current_media_id))
+            await _safe_reply(
+                whatsapp,
+                sender,
+                f"Photo saved ({count} ready). "
+                "Send more photos or send your product details to publish.",
+            )
+            return
+    elif msg_type == "text":
+        raw_text = (message.get("text") or {}).get("body")
+    else:
+        await _safe_reply(
+            whatsapp,
+            sender,
+            f"Unsupported message type '{msg_type}'.\n\n{usage_text}",
+        )
+        return
 
+    buffered_count = image_buffer.peek_count(sender) if image_buffer is not None else 0
+    has_any_image = bool(current_media_id) or buffered_count > 0
+
+    try:
+        command = await _parse_incoming_command(
+            raw_text,
+            has_image=has_any_image,
+            llm_parser=llm_parser,
+        )
+    except ParseError as exc:
+        await _safe_reply(whatsapp, sender, str(exc))
+        return
+    except LLMParserError as exc:
+        logger.error("OpenAI command parsing failed: %s", exc)
+        await _safe_reply(
+            whatsapp,
+            sender,
+            f"Could not understand your message right now. Try the quick format:\n\n{USAGE_HELP}",
+        )
+        return
+
+    if command.clarification:
+        await _safe_reply(whatsapp, sender, command.clarification)
+        return
+
+    if command.action == "help":
+        await _safe_reply(whatsapp, sender, usage_text)
+        return
+
+    # Collect media IDs only for create/update actions
+    media_ids: list[str] = []
+    if command.action in ("create", "update"):
+        if image_buffer is not None:
+            media_ids.extend(image_buffer.pop_all(sender))
+        if current_media_id:
+            media_ids.append(str(current_media_id))
+
+    if command.action == "create" and not media_ids:
+        await _safe_reply(
+            whatsapp,
+            sender,
+            f"Please attach a product photo when creating a new product.\n\n{usage_text}",
+        )
+        return
+
+    images: list[dict[str, str]] | None = None
+    if media_ids:
         try:
-            media = await whatsapp.download_media(media_id)
+            images = await _download_media_attachments(whatsapp, media_ids)
         except Exception as exc:
             logger.error("WhatsApp media download failed: %s", exc)
             await _safe_reply(
@@ -131,60 +410,22 @@ async def _process_whatsapp_message_inner(
             )
             return
 
-        images = [build_image_attachment(media.content, filename=media.filename)]
-
-    elif msg_type == "text":
-        text_body = (message.get("text") or {}).get("body")
-        try:
-            command = parse_product_caption(text_body)
-        except ParseError as exc:
-            await _safe_reply(whatsapp, sender, str(exc))
-            return
-
-        if command.action == "create":
-            await _safe_reply(
-                whatsapp,
-                sender,
-                f"Please attach a product photo when creating a new product.\n\n{USAGE_HELP}",
-            )
-            return
-    else:
-        await _safe_reply(
-            whatsapp,
-            sender,
-            f"Unsupported message type '{msg_type}'.\n\n{USAGE_HELP}",
-        )
-        return
-
-    body_html = description_to_html(command.description)
-    variants = [{"price": command.price}]
-
     try:
-        if command.action == "update" and command.product_id is not None:
-            product = await shopify.update_product(
-                command.product_id,
-                title=command.title,
-                body_html=body_html,
-                variants=variants,
-                images=images,
-            )
-            verb = "updated"
-        else:
-            product = await shopify.create_product(
-                title=command.title,
-                body_html=body_html,
-                variants=variants,
-                images=images,
-            )
-            verb = "created"
+        if command.action == "create":
+            await _handle_create(whatsapp, shopify, sender, command, images)
+        elif command.action == "update":
+            await _handle_update(whatsapp, shopify, sender, command, images)
+        elif command.action == "set_inventory":
+            await _handle_inventory_change(whatsapp, shopify, sender, command, mode="set")
+        elif command.action == "adjust_inventory":
+            await _handle_inventory_change(whatsapp, shopify, sender, command, mode="adjust")
+        elif command.action == "get_inventory":
+            await _handle_get_inventory(whatsapp, shopify, sender, command)
+        elif command.action == "set_status":
+            await _handle_set_status(whatsapp, shopify, sender, command)
     except ShopifyError as exc:
         logger.error("Shopify API error: %s", exc)
-        await _safe_reply(
-            whatsapp,
-            sender,
-            f"Could not save product to Shopify: {exc}",
-        )
-        return
+        await _safe_reply(whatsapp, sender, f"Could not save product to Shopify: {exc}")
     except Exception:
         logger.exception("Unexpected error while processing WhatsApp message")
         await _safe_reply(
@@ -192,17 +433,308 @@ async def _process_whatsapp_message_inner(
             sender,
             "An unexpected error occurred while saving your product. Please try again.",
         )
+
+
+async def _handle_create(
+    whatsapp: WhatsAppClient,
+    shopify: ShopifyClient,
+    sender: str,
+    command: SellerCommand,
+    images: list[dict[str, str]] | None,
+) -> None:
+    if not command.title or not command.price:
+        await _safe_reply(
+            whatsapp,
+            sender,
+            "Please include at least a product name and price to create a product.",
+        )
         return
 
-    reply = (
-        f"Product {verb}!\n"
-        f"Name: {product.title}\n"
-        f"Price: {command.price}\n"
-        f"ID: {product.id}\n"
-        f"Store URL: {product.storefront_url}\n"
-        f"Admin URL: {product.admin_url}"
+    variants_payload, options_payload, desired_quantities = _build_create_variants_and_options(
+        command
     )
-    await _safe_reply(whatsapp, sender, reply)
+    body_html = description_to_html(command.description or command.title)
+    product = await shopify.create_product(
+        title=command.title,
+        body_html=body_html,
+        variants=variants_payload,
+        images=images,
+        options=options_payload,
+        vendor=command.vendor,
+        product_type=command.product_type,
+        tags=command.tags or None,
+        status=command.status,
+    )
+
+    notes: list[str] = []
+    created_variants = product.raw.get("variants") or []
+
+    # Set initial inventory levels if requested
+    stock_summary: list[str] = []
+    if any(qty is not None for qty in desired_quantities):
+        try:
+            for idx, qty in enumerate(desired_quantities):
+                if qty is None or idx >= len(created_variants):
+                    continue
+                inv_item_id = created_variants[idx].get("inventory_item_id")
+                if inv_item_id:
+                    available = await shopify.set_inventory_level(int(inv_item_id), qty)
+                    v_title = created_variants[idx].get("title") or "Default"
+                    stock_summary.append(f"{v_title}: {available}")
+        except ShopifyError as exc:
+            logger.warning("Could not set initial inventory levels: %s", exc)
+            notes.append(
+                "Note: Stock could not be set (ensure write_inventory & read_locations scopes)."
+            )
+
+    # Link collections if requested
+    linked_collections: list[str] = []
+    if command.collections:
+        try:
+            linked_collections = await shopify.add_product_to_collections(
+                product.id, command.collections
+            )
+        except ShopifyError as exc:
+            logger.warning("Could not link collections: %s", exc)
+            notes.append(f"Note: Collections could not be linked ({exc}).")
+
+    # Assign shipping profile if requested
+    matched_profile: str | None = None
+    if command.shipping_profile:
+        variant_ids = [int(v["id"]) for v in created_variants if v.get("id")]
+        try:
+            matched_profile, available_profiles = await shopify.assign_shipping_profile(
+                variant_ids, command.shipping_profile
+            )
+            if not matched_profile:
+                avail = ", ".join(available_profiles) or "none found"
+                notes.append(
+                    f"Note: Shipping profile '{command.shipping_profile}' not found "
+                    f"(available: {avail})."
+                )
+        except ShopifyError as exc:
+            logger.warning("Could not assign shipping profile: %s", exc)
+            notes.append(
+                "Note: Shipping profile could not be assigned "
+                "(ensure read_shipping & write_shipping scopes)."
+            )
+
+    lines = [
+        "Product created!",
+        f"Name: {product.title}",
+        f"Price: {command.price}"
+        + (f" (MRP: {command.compare_at_price})" if command.compare_at_price else ""),
+        f"ID: {product.id}",
+    ]
+    if command.status:
+        lines.append(f"Status: {command.status}")
+    if images and len(images) > 1:
+        lines.append(f"Photos: {len(images)}")
+    if stock_summary:
+        lines.append(f"Stock: {', '.join(stock_summary)}")
+    if linked_collections:
+        lines.append(f"Collections: {', '.join(linked_collections)}")
+    if matched_profile:
+        lines.append(f"Shipping: {matched_profile}")
+    lines.append(f"Store URL: {product.storefront_url}")
+    lines.append(f"Admin URL: {product.admin_url}")
+    if notes:
+        lines.extend(["", *notes])
+
+    await _safe_reply(whatsapp, sender, "\n".join(lines))
+
+
+async def _handle_update(
+    whatsapp: WhatsAppClient,
+    shopify: ShopifyClient,
+    sender: str,
+    command: SellerCommand,
+    images: list[dict[str, str]] | None,
+) -> None:
+    target, err = await _resolve_product(shopify, command)
+    if err or target is None:
+        await _safe_reply(whatsapp, sender, err or "Product not found.")
+        return
+
+    variant_patch: dict[str, Any] = {}
+    if command.price is not None:
+        variant_patch["price"] = command.price
+    if command.compare_at_price is not None:
+        variant_patch["compare_at_price"] = command.compare_at_price
+    if command.weight is not None:
+        variant_patch["weight"] = command.weight
+        variant_patch["weight_unit"] = command.weight_unit or "g"
+    if command.requires_shipping is not None:
+        variant_patch["requires_shipping"] = command.requires_shipping
+
+    body_html = (
+        description_to_html(command.description) if command.description is not None else None
+    )
+    product = await shopify.update_product(
+        target.id,
+        title=command.title,
+        body_html=body_html,
+        variants=[variant_patch] if variant_patch else None,
+        images=images,
+        vendor=command.vendor,
+        product_type=command.product_type,
+        tags=command.tags or None,
+        status=command.status,
+    )
+
+    notes: list[str] = []
+    linked_collections: list[str] = []
+    if command.collections:
+        try:
+            linked_collections = await shopify.add_product_to_collections(
+                product.id, command.collections
+            )
+        except ShopifyError as exc:
+            notes.append(f"Note: Collections could not be linked ({exc}).")
+
+    matched_profile: str | None = None
+    if command.shipping_profile:
+        updated_variants = product.raw.get("variants") or []
+        variant_ids = [int(v["id"]) for v in updated_variants if v.get("id")]
+        try:
+            matched_profile, available_profiles = await shopify.assign_shipping_profile(
+                variant_ids, command.shipping_profile
+            )
+            if not matched_profile:
+                avail = ", ".join(available_profiles) or "none found"
+                notes.append(
+                    f"Note: Shipping profile '{command.shipping_profile}' not found "
+                    f"(available: {avail})."
+                )
+        except ShopifyError as exc:
+            logger.warning("Could not assign shipping profile: %s", exc)
+            notes.append(
+                "Note: Shipping profile could not be assigned "
+                "(ensure read_shipping & write_shipping scopes)."
+            )
+
+    price_display = command.price or (
+        str((product.raw.get("variants") or [{}])[0].get("price", ""))
+    )
+    lines = [
+        "Product updated!",
+        f"Name: {product.title}",
+        f"Price: {price_display}",
+        f"ID: {product.id}",
+    ]
+    if linked_collections:
+        lines.append(f"Collections: {', '.join(linked_collections)}")
+    if matched_profile:
+        lines.append(f"Shipping: {matched_profile}")
+    lines.append(f"Store URL: {product.storefront_url}")
+    lines.append(f"Admin URL: {product.admin_url}")
+    if notes:
+        lines.extend(["", *notes])
+
+    await _safe_reply(whatsapp, sender, "\n".join(lines))
+
+
+async def _handle_inventory_change(
+    whatsapp: WhatsAppClient,
+    shopify: ShopifyClient,
+    sender: str,
+    command: SellerCommand,
+    *,
+    mode: str,
+) -> None:
+    target, err = await _resolve_product(shopify, command)
+    if err or target is None:
+        await _safe_reply(whatsapp, sender, err or "Product not found.")
+        return
+
+    variants = target.raw.get("variants") or []
+    variant, v_err = _match_variant(variants, command.variant_query)
+    if v_err or variant is None:
+        await _safe_reply(whatsapp, sender, v_err or "Variant not found.")
+        return
+
+    inv_item_id = variant.get("inventory_item_id")
+    if not inv_item_id:
+        await _safe_reply(
+            whatsapp,
+            sender,
+            f"Inventory tracking is not enabled on '{target.title}'.",
+        )
+        return
+
+    if mode == "set":
+        if command.inventory_quantity is None:
+            await _safe_reply(whatsapp, sender, "Please specify the target stock quantity.")
+            return
+        new_qty = await shopify.set_inventory_level(int(inv_item_id), command.inventory_quantity)
+    else:
+        if command.inventory_delta is None:
+            await _safe_reply(whatsapp, sender, "Please specify how much stock to add or remove.")
+            return
+        new_qty = await shopify.adjust_inventory_level(int(inv_item_id), command.inventory_delta)
+
+    v_label = variant.get("title") or "Default"
+    await _safe_reply(
+        whatsapp,
+        sender,
+        f"Inventory updated!\n"
+        f"Product: {target.title}\n"
+        f"Variant: {v_label}\n"
+        f"Available Stock: {new_qty}\n"
+        f"Admin URL: {target.admin_url}",
+    )
+
+
+async def _handle_get_inventory(
+    whatsapp: WhatsAppClient,
+    shopify: ShopifyClient,
+    sender: str,
+    command: SellerCommand,
+) -> None:
+    target, err = await _resolve_product(shopify, command)
+    if err or target is None:
+        await _safe_reply(whatsapp, sender, err or "Product not found.")
+        return
+
+    variants = target.raw.get("variants") or []
+    status = target.raw.get("status") or "active"
+    lines = [
+        f"Inventory for {target.title} (ID: {target.id})",
+        f"Status: {status}",
+    ]
+    for v in variants:
+        v_title = v.get("title") or "Default"
+        qty = v.get("inventory_quantity")
+        price = v.get("price")
+        qty_str = str(qty) if qty is not None else "untracked"
+        lines.append(f"• {v_title}: {qty_str} in stock (Price: {price})")
+    lines.append(f"Admin URL: {target.admin_url}")
+    await _safe_reply(whatsapp, sender, "\n".join(lines))
+
+
+async def _handle_set_status(
+    whatsapp: WhatsAppClient,
+    shopify: ShopifyClient,
+    sender: str,
+    command: SellerCommand,
+) -> None:
+    if not command.status:
+        await _safe_reply(whatsapp, sender, "Please specify active, draft, or archived.")
+        return
+    target, err = await _resolve_product(shopify, command)
+    if err or target is None:
+        await _safe_reply(whatsapp, sender, err or "Product not found.")
+        return
+
+    updated = await shopify.set_product_status(target.id, command.status)
+    await _safe_reply(
+        whatsapp,
+        sender,
+        f"Product status updated!\n"
+        f"Name: {updated.title}\n"
+        f"Status: {command.status}\n"
+        f"Admin URL: {updated.admin_url}",
+    )
 
 
 def create_app(
@@ -211,9 +743,10 @@ def create_app(
     whatsapp_client: WhatsAppClient | None = None,
     shopify_client: ShopifyClient | None = None,
     shopify_clients: dict[str, ShopifyClient] | None = None,
+    llm_parser: OpenAICommandParser | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
-    app = FastAPI(title="ShopifyBot WhatsApp Webhook", version="0.2.0")
+    app = FastAPI(title="ShopifyBot WhatsApp Webhook", version="0.3.0")
 
     def _get_settings() -> Settings:
         return settings if settings is not None else get_settings()
@@ -228,8 +761,10 @@ def create_app(
         )
 
     cached_shopify_clients: dict[tuple[str, str, str, str, str], ShopifyClient] = {}
+    cached_llm_parser: OpenAICommandParser | None = llm_parser
     deduplicator: MessageDeduplicator | None = None
     upload_semaphore: asyncio.Semaphore | None = None
+    pending_images: PendingImageBuffer | None = None
 
     def _get_deduplicator(cfg: Settings) -> MessageDeduplicator:
         nonlocal deduplicator
@@ -245,6 +780,24 @@ def create_app(
         if upload_semaphore is None:
             upload_semaphore = asyncio.Semaphore(cfg.max_concurrent_uploads)
         return upload_semaphore
+
+    def _get_image_buffer(cfg: Settings) -> PendingImageBuffer:
+        nonlocal pending_images
+        if pending_images is None:
+            pending_images = PendingImageBuffer(ttl_seconds=cfg.media_batch_window_seconds)
+        return pending_images
+
+    def _get_llm_parser(cfg: Settings) -> OpenAICommandParser | None:
+        nonlocal cached_llm_parser
+        if cached_llm_parser is not None:
+            return cached_llm_parser
+        if cfg.openai_api_key:
+            cached_llm_parser = OpenAICommandParser(
+                api_key=cfg.openai_api_key,
+                model=cfg.openai_model,
+                base_url=cfg.openai_base_url,
+            )
+        return cached_llm_parser
 
     def _get_shopify_client_for_merchant(
         sender: str,
@@ -348,6 +901,8 @@ def create_app(
         if queued_jobs:
             wa_client = _get_whatsapp_client(cfg)
             semaphore = _get_semaphore(cfg)
+            parser = _get_llm_parser(cfg)
+            img_buf = _get_image_buffer(cfg)
             for msg, sender, merchant in queued_jobs:
                 sh_client = _get_shopify_client_for_merchant(sender, merchant)
                 background_tasks.add_task(
@@ -356,6 +911,8 @@ def create_app(
                     wa_client,
                     sh_client,
                     semaphore,
+                    parser,
+                    img_buf,
                 )
 
         result: dict[str, Any] = {"status": "ok", "queued": len(queued_jobs)}
