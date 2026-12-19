@@ -810,14 +810,12 @@ async def _handle_set_status(
     )
 
 
-async def _handle_whatsapp_pairing(
+async def _send_pairing_reply(
     whatsapp: WhatsAppClient,
-    store: MerchantStore,
     sender: str,
-    code: str,
+    linked: LinkedMerchant | None,
     connect_url: str,
 ) -> None:
-    linked = store.redeem_pairing_code(code, sender)
     if linked is None:
         await _safe_reply(
             whatsapp,
@@ -1019,8 +1017,9 @@ def create_app(
         messages = _extract_messages(payload)
         dedup = _get_deduplicator(cfg)
         store = _get_merchant_store(cfg)
+        img_buf = _get_image_buffer(cfg)
         queued_jobs: list[tuple[dict[str, Any], str, MerchantConfig]] = []
-        pairing_jobs: list[tuple[str, str]] = []
+        pairing_replies: list[tuple[str, LinkedMerchant | None]] = []
         staff_jobs: list[LinkedMerchant] = []
         duplicates_ignored = 0
 
@@ -1031,14 +1030,20 @@ def create_app(
                 str((msg.get("text") or {}).get("body") or "") if msg.get("type") == "text" else ""
             )
 
-            # 1. Self-serve WhatsApp pairing ("LINK 123456") works for any sender when DB is enabled
+            # 1. Self-serve WhatsApp pairing ("LINK 123456") runs synchronously so subsequent
+            # messages in the same webhook batch resolve to the newly paired store and clear
+            # any buffered photos from a previously linked store.
             link_match = _LINK_CODE_RE.match(raw_text) if store is not None else None
             if link_match is not None and sender:
                 if not dedup.mark_if_new(msg_id):
                     logger.info("Ignoring duplicate WhatsApp webhook message_id=%s", msg_id)
                     duplicates_ignored += 1
                     continue
-                pairing_jobs.append((sender, link_match.group(1)))
+                assert store is not None
+                linked_now = store.redeem_pairing_code(link_match.group(1), sender)
+                if linked_now is not None:
+                    img_buf.pop_all(sender)
+                pairing_replies.append((sender, linked_now))
                 continue
 
             # 2. Resolve merchant from persistent DB first, then MERCHANTS_JSON / single-merchant
@@ -1060,19 +1065,17 @@ def create_app(
 
             queued_jobs.append((msg, sender, merchant))
 
-        total_queued = len(queued_jobs) + len(pairing_jobs) + len(staff_jobs)
+        total_queued = len(queued_jobs) + len(pairing_replies) + len(staff_jobs)
         if total_queued:
             wa_client = _get_whatsapp_client(cfg)
             connect_base = cfg.app_base_url or str(request.base_url).rstrip("/")
             connect_url = f"{connect_base}/connect"
-            for sender, code in pairing_jobs:
-                assert store is not None
+            for sender, linked_now in pairing_replies:
                 background_tasks.add_task(
-                    _handle_whatsapp_pairing,
+                    _send_pairing_reply,
                     wa_client,
-                    store,
                     sender,
-                    code,
+                    linked_now,
                     connect_url,
                 )
             for linked in staff_jobs:
@@ -1083,7 +1086,6 @@ def create_app(
             wa_client = _get_whatsapp_client(cfg)
             semaphore = _get_semaphore(cfg)
             parser = _get_llm_parser(cfg)
-            img_buf = _get_image_buffer(cfg)
             for msg, sender, merchant in queued_jobs:
                 sh_client = _get_shopify_client_for_merchant(sender, merchant)
                 background_tasks.add_task(

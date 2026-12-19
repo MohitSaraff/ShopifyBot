@@ -342,3 +342,111 @@ def test_full_oauth_onboarding_whatsapp_pairing_and_multi_staff() -> None:
     assert store.list_shop_phones("new-client-store.myshopify.com") == []
     assert store.get_merchant_by_phone("919876500001") is None
     assert store.get_merchant_by_phone("919876500002") is None
+
+
+@respx.mock
+def test_batched_link_and_upload_hits_new_store_and_clears_prior_photo_buffer() -> None:
+    cfg = _make_oauth_settings()
+    store = MerchantStore("sqlite:///:memory:", encryption_key=cfg.token_encryption_key)
+    store.upsert_shop("store-a.myshopify.com", "shpat_a")
+    store.upsert_shop("store-b.myshopify.com", "shpat_b")
+    code_a = store.create_pairing_code("store-a.myshopify.com", role="owner")
+    assert store.redeem_pairing_code(code_a, "919900112233") is not None
+    code_b = store.create_pairing_code("store-b.myshopify.com", role="owner")
+
+    app = create_app(settings=cfg, merchant_store=store)
+    client = TestClient(app)
+
+    respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.r"}]})
+    )
+    respx.get("https://graph.facebook.com/v21.0/img-from-a").mock(
+        return_value=httpx.Response(
+            200, json={"url": "https://lookaside.fbsbx.com/a", "mime_type": "image/jpeg"}
+        )
+    )
+    respx.get("https://lookaside.fbsbx.com/a").mock(
+        return_value=httpx.Response(200, content=b"old-store-a-photo")
+    )
+    respx.get("https://graph.facebook.com/v21.0/img-from-b").mock(
+        return_value=httpx.Response(
+            200, json={"url": "https://lookaside.fbsbx.com/b", "mime_type": "image/jpeg"}
+        )
+    )
+    respx.get("https://lookaside.fbsbx.com/b").mock(
+        return_value=httpx.Response(200, content=b"new-store-b-photo")
+    )
+    store_b_create = respx.post(
+        "https://store-b.myshopify.com/admin/api/2024-10/products.json"
+    ).mock(
+        return_value=httpx.Response(
+            201,
+            json={
+                "product": {
+                    "id": 999,
+                    "title": "New Store B Item",
+                    "handle": "new-store-b-item",
+                    "variants": [{"id": 1, "price": "500.00"}],
+                }
+            },
+        )
+    )
+
+    # Buffer a captionless photo while still linked to store-a
+    _post_wa(
+        client,
+        {
+            "from": "919900112233",
+            "id": "w-buf-a",
+            "type": "image",
+            "image": {"id": "img-from-a"},
+        },
+    )
+
+    # Send a single batched webhook: LINK to store-b + create product immediately after
+    batched_payload = {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "changes": [
+                    {
+                        "field": "messages",
+                        "value": {
+                            "messages": [
+                                {
+                                    "from": "919900112233",
+                                    "id": "w-link-b",
+                                    "type": "text",
+                                    "text": {"body": f"LINK {code_b}"},
+                                },
+                                {
+                                    "from": "919900112233",
+                                    "id": "w-prod-b",
+                                    "type": "image",
+                                    "image": {
+                                        "id": "img-from-b",
+                                        "caption": "New Store B Item | 500 | Fresh item",
+                                    },
+                                },
+                            ]
+                        },
+                    }
+                ]
+            }
+        ],
+    }
+    raw = json.dumps(batched_payload).encode()
+    resp = client.post(
+        "/webhook",
+        content=raw,
+        headers={
+            "Content-Type": "application/json",
+            "X-Hub-Signature-256": _sign_whatsapp(raw),
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.json()["queued"] == 2
+    assert store_b_create.call_count == 1
+    sent_body = json.loads(store_b_create.calls.last.request.content)
+    # Only the new store-b photo is attached; buffered store-a photo was cleared on re-link
+    assert len(sent_body["product"]["images"]) == 1
