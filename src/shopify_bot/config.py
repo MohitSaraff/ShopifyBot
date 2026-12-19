@@ -86,6 +86,8 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     openai_model: str = ""
     openai_base_url: str = ""
+    openai_transcription_model: str = "whisper-1"
+    shopify_auto_publish_online_store: bool = False
 
     host: str = "0.0.0.0"
     port: int = 8000
@@ -134,6 +136,7 @@ class Settings(BaseSettings):
         )
         self.openai_model = self.openai_model.strip() or default_model
         self.openai_base_url = (self.openai_base_url.strip() or default_base_url).rstrip("/")
+        self.openai_transcription_model = self.openai_transcription_model.strip() or "whisper-1"
         if self.openai_api_key:
             parsed_url = urlparse(self.openai_base_url)
             host = (parsed_url.hostname or "").lower()

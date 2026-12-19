@@ -591,6 +591,58 @@ class ShopifyClient:
             )
         return self._to_product(resp.json())
 
+    async def publish_to_online_store(self, product_id: int) -> tuple[bool, str | None]:
+        """Publish a product to the Online Store sales channel via GraphQL.
+
+        Returns ``(True, None)`` when published, or ``(False, note)`` when the app lacks
+        ``read_publications``/``write_publications`` scopes or no Online Store channel exists.
+        """
+        pub_id = getattr(self, "_online_store_publication_id", None)
+        if not pub_id:
+            try:
+                data = await self.graphql(
+                    """
+                    query {
+                      publications(first: 20) {
+                        nodes { id name }
+                      }
+                    }
+                    """
+                )
+            except ShopifyError as exc:
+                return False, f"Online Store publish skipped ({exc})"
+            nodes = (data.get("publications") or {}).get("nodes") or []
+            for node in nodes:
+                if str(node.get("name", "")).strip().lower() == "online store":
+                    pub_id = str(node.get("id") or "")
+                    break
+            if not pub_id:
+                return False, "Online Store sales channel not found"
+            self._online_store_publication_id = pub_id
+
+        mutation = """
+        mutation PublishToOnlineStore($id: ID!, $input: [PublicationInput!]!) {
+          publishablePublish(id: $id, input: $input) {
+            userErrors { field message }
+          }
+        }
+        """
+        try:
+            result = await self.graphql(
+                mutation,
+                {
+                    "id": f"gid://shopify/Product/{product_id}",
+                    "input": [{"publicationId": pub_id}],
+                },
+            )
+        except ShopifyError as exc:
+            return False, f"Online Store publish skipped ({exc})"
+
+        user_errors = (result.get("publishablePublish") or {}).get("userErrors") or []
+        if user_errors:
+            return False, f"Online Store publish error: {user_errors[0].get('message')}"
+        return True, None
+
     async def create_product(
         self,
         *,

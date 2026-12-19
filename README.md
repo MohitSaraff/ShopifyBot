@@ -128,6 +128,8 @@ Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
 | `OPENAI_API_KEY` | Optional (Phase 1) | `""` | Direct OpenAI API key (or OpenAI-compatible key) for natural-language commands |
 | `OPENAI_MODEL` | No | `openai/gpt-4o-mini` / `gpt-4o-mini` | Model override for structured command extraction |
 | `OPENAI_BASE_URL` | No | Gateway or OpenAI URL | OpenAI-compatible API base URL override (must use `https://` for remote hosts) |
+| `OPENAI_TRANSCRIPTION_MODEL` | No | `whisper-1` | Audio transcription model used for incoming WhatsApp voice notes |
+| `SHOPIFY_AUTO_PUBLISH_ONLINE_STORE` | No | `false` | When `true`, also publishes `active` products to the Online Store channel (`read_publications,write_publications`) |
 | `HOST` | No | `0.0.0.0` | Server bind address |
 | `PORT` | No | `8000` | Server bind port |
 

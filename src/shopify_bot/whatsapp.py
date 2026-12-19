@@ -83,11 +83,11 @@ class WhatsAppClient:
                 f"Failed to download media binary ({file_resp.status_code}): {file_resp.text}"
             )
 
-        mime_type = (
-            meta.get("mime_type")
-            or file_resp.headers.get("content-type", "image/jpeg").split(";", 1)[0]
+        raw_mime = meta.get("mime_type") or file_resp.headers.get("content-type", "image/jpeg")
+        mime_type = str(raw_mime).split(";", 1)[0].strip() or "image/jpeg"
+        ext = mimetypes.guess_extension(mime_type) or (
+            ".ogg" if mime_type.startswith("audio/") else ".jpg"
         )
-        ext = mimetypes.guess_extension(mime_type) or ".jpg"
         if ext == ".jpe":
             ext = ".jpg"
         return MediaFile(
@@ -98,13 +98,48 @@ class WhatsAppClient:
 
     async def send_text_message(self, to: str, body: str) -> dict[str, Any]:
         """Send a plain-text WhatsApp reply message."""
-        url = f"{self._base_url}/{self.phone_number_id}/messages"
         payload = {
             "messaging_product": "whatsapp",
             "to": to,
             "type": "text",
             "text": {"body": body},
         }
+        return await self._post_message(payload)
+
+    async def send_interactive_buttons(
+        self,
+        to: str,
+        body: str,
+        buttons: list[tuple[str, str]],
+    ) -> dict[str, Any]:
+        """Send a WhatsApp interactive reply-button message (up to 3 buttons)."""
+        if not buttons or len(buttons) > 3:
+            raise ValueError("WhatsApp interactive messages support 1 to 3 buttons")
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": to,
+            "type": "interactive",
+            "interactive": {
+                "type": "button",
+                "body": {"text": body[:1024]},
+                "action": {
+                    "buttons": [
+                        {
+                            "type": "reply",
+                            "reply": {
+                                "id": btn_id[:256],
+                                "title": btn_title[:20],
+                            },
+                        }
+                        for btn_id, btn_title in buttons
+                    ]
+                },
+            },
+        }
+        return await self._post_message(payload)
+
+    async def _post_message(self, payload: dict[str, Any]) -> dict[str, Any]:
+        url = f"{self._base_url}/{self.phone_number_id}/messages"
         headers = {**self._auth_headers, "Content-Type": "application/json"}
 
         if self._http_client is not None:

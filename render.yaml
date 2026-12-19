@@ -47,3 +47,7 @@ services:
         sync: false
       - key: OPENAI_BASE_URL
         sync: false
+      - key: OPENAI_TRANSCRIPTION_MODEL
+        value: whisper-1
+      - key: SHOPIFY_AUTO_PUBLISH_ONLINE_STORE
+        value: "false"

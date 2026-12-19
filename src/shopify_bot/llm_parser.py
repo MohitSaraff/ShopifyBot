@@ -165,6 +165,11 @@ Rules:
    "Sold 2 Purple Cotton Kurta M offline" or "Update Blue Linen Shirt L price to 2499"), put ONLY
    the product name in `product_query` ("Purple Cotton Kurta") and put the variant in
    `variant_query` ("M" / "L").
+9. When product photo(s) are provided with the message, inspect the image(s) to infer a clean,
+   accurate `title`, concise 1-2 sentence SEO `description`, `product_type`, and relevant `tags`
+   whenever the seller omitted them (e.g. if they only typed a price like "2499" or
+   "2999 sizes S/M/L").
+   Never ask for clarification on title/description if you can clearly infer them from the photo.
 """
 
 _RESPONSE_SCHEMA: dict[str, Any] = {
@@ -285,6 +290,7 @@ class OpenAICommandParser:
         api_key: str,
         model: str = "gpt-4o-mini",
         base_url: str = "https://api.openai.com/v1",
+        transcription_model: str = "whisper-1",
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         cleaned_url = base_url.strip().rstrip("/")
@@ -299,22 +305,72 @@ class OpenAICommandParser:
         self.api_key = api_key.strip()
         self.model = model.strip() or "gpt-4o-mini"
         self.base_url = cleaned_url
+        self.transcription_model = transcription_model.strip() or "whisper-1"
         self._http_client = http_client
 
-    async def parse(self, text: str, *, has_image: bool = False) -> SellerCommand:
-        """Parse a seller's natural-language WhatsApp message into a SellerCommand."""
+    async def transcribe_audio(
+        self,
+        audio_bytes: bytes,
+        *,
+        filename: str = "voice.ogg",
+        mime_type: str = "audio/ogg",
+    ) -> str:
+        """Transcribe a WhatsApp voice note via OpenAI-compatible /audio/transcriptions."""
+        url = f"{self.base_url}/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        files = {"file": (filename, audio_bytes, mime_type)}
+        data = {"model": self.transcription_model}
+        try:
+            if self._http_client is not None:
+                resp = await self._http_client.post(url, data=data, files=files, headers=headers)
+            else:
+                async with httpx.AsyncClient(timeout=45.0) as client:
+                    resp = await client.post(url, data=data, files=files, headers=headers)
+        except httpx.HTTPError as exc:
+            raise LLMParserError(f"Audio transcription request failed: {exc}") from exc
+
+        if resp.is_error:
+            raise LLMParserError(f"Audio transcription API error ({resp.status_code}): {resp.text}")
+
+        try:
+            text = str(resp.json().get("text") or "").strip()
+        except (ValueError, AttributeError) as exc:
+            raise LLMParserError(f"Unexpected transcription response: {exc}") from exc
+        if not text:
+            raise LLMParserError("Could not understand the voice note (empty transcript).")
+        return text
+
+    async def parse(
+        self,
+        text: str,
+        *,
+        has_image: bool = False,
+        image_data_urls: list[str] | None = None,
+    ) -> SellerCommand:
+        """Parse a seller's WhatsApp message (and optional photos) into a SellerCommand."""
         if not text or not text.strip():
             return SellerCommand(action="help")
 
-        photo_flag = "yes" if has_image else "no"
+        photo_flag = "yes" if (has_image or image_data_urls) else "no"
         user_prompt = f"Has attached product photo(s): {photo_flag}\nMessage:\n{text.strip()}"
+        if image_data_urls:
+            user_content: Any = [
+                {"type": "text", "text": user_prompt},
+                *[
+                    {"type": "image_url", "image_url": {"url": url, "detail": "low"}}
+                    for url in image_data_urls[:3]
+                ],
+            ]
+        else:
+            user_content = user_prompt
+
         payload = {
             "model": self.model,
             "temperature": 0,
             "response_format": _RESPONSE_SCHEMA,
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
+                {"role": "user", "content": user_content},
             ],
         }
         headers = {
