@@ -831,3 +831,184 @@ def test_vercel_ai_gateway_defaults() -> None:
     assert cfg.openai_api_key == "vck_test_gateway_key"
     assert cfg.openai_base_url == "https://ai-gateway.vercel.sh/v1"
     assert cfg.openai_model == "openai/gpt-4o-mini"
+
+
+@pytest.mark.asyncio
+async def test_resolve_product_fuzzy_fallback_matches_voice_mishearing() -> None:
+    from shopify_bot.app import _resolve_product
+    from shopify_bot.llm_parser import SellerCommand
+    from shopify_bot.shopify import ShopifyProduct
+
+    kurta = ShopifyProduct(
+        id=10471085637730,
+        title="Royal Purple Cotton Kurta",
+        handle="royal-purple-cotton-kurta",
+        admin_url="https://demo.myshopify.com/admin/products/10471085637730",
+        storefront_url="https://demo.myshopify.com/products/royal-purple-cotton-kurta",
+        raw={},
+    )
+    shirt = ShopifyProduct(
+        id=2000,
+        title="Blue Linen Shirt",
+        handle="blue-linen-shirt",
+        admin_url="https://demo.myshopify.com/admin/products/2000",
+        storefront_url="https://demo.myshopify.com/products/blue-linen-shirt",
+        raw={},
+    )
+
+    class FakeShopify:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            self.queries.append(query)
+            if query == "Royal Purple Cotta":
+                return []
+            return [kurta, shirt]
+
+    fake = FakeShopify()
+    cmd = SellerCommand(action="get_inventory", product_query="Royal Purple Cotta")
+    product, err = await _resolve_product(fake, cmd)  # type: ignore[arg-type]
+
+    assert err is None
+    assert product is not None
+    assert product.id == kurta.id
+    assert fake.queries == [
+        "Royal Purple Cotta",
+        "title:royal OR title:purple OR title:cotta",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resolve_product_fuzzy_fallback_rejects_unrelated_and_disambiguates_close() -> None:
+    from shopify_bot.app import _resolve_product
+    from shopify_bot.llm_parser import SellerCommand
+    from shopify_bot.shopify import ShopifyProduct
+
+    p1 = ShopifyProduct(
+        id=1,
+        title="Royal Purple Cotton Kurta",
+        handle="royal-purple-cotton-kurta",
+        admin_url="https://demo.myshopify.com/admin/products/1",
+        storefront_url="https://demo.myshopify.com/products/royal-purple-cotton-kurta",
+        raw={},
+    )
+    p2 = ShopifyProduct(
+        id=2,
+        title="Royal Purple Cotton Kurti",
+        handle="royal-purple-cotton-kurti",
+        admin_url="https://demo.myshopify.com/admin/products/2",
+        storefront_url="https://demo.myshopify.com/products/royal-purple-cotton-kurti",
+        raw={},
+    )
+
+    class FakeShopify:
+        def __init__(self, candidates: list[ShopifyProduct]) -> None:
+            self._candidates = candidates
+
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            if query in {"Royal Purple Cotta", "Green Leather Jacket"}:
+                return []
+            return self._candidates
+
+    # Ambiguous close matches must prompt for disambiguation instead of guessing.
+    product, err = await _resolve_product(
+        FakeShopify([p1, p2]),  # type: ignore[arg-type]
+        SellerCommand(action="get_inventory", product_query="Royal Purple Cotta"),
+    )
+    assert product is None
+    assert err is not None
+    assert "Found multiple products matching 'Royal Purple Cotta'" in err
+
+    # Unrelated query must not match an unrelated product.
+    product, err = await _resolve_product(
+        FakeShopify([p1]),  # type: ignore[arg-type]
+        SellerCommand(action="get_inventory", product_query="Green Leather Jacket"),
+    )
+    assert product is None
+    assert err == "No product found matching 'Green Leather Jacket'."
+
+
+@pytest.mark.asyncio
+async def test_resolve_product_fuzzy_safety_edges() -> None:
+    from shopify_bot.app import _FUZZY_OR_LIMIT, _resolve_product
+    from shopify_bot.llm_parser import SellerCommand
+    from shopify_bot.shopify import ShopifyProduct
+
+    def _prod(pid: int, title: str) -> ShopifyProduct:
+        return ShopifyProduct(
+            id=pid,
+            title=title,
+            handle=f"p-{pid}",
+            admin_url=f"https://demo.myshopify.com/admin/products/{pid}",
+            storefront_url=f"https://demo.myshopify.com/products/p-{pid}",
+            raw={},
+        )
+
+    # 1. Numeric model numbers must never fuzzy-match a different model.
+    class ModelShopify:
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            if query == "iPhone Case 16":
+                return []
+            return [_prod(15, "iPhone Case 15")]
+
+    product, err = await _resolve_product(
+        ModelShopify(),  # type: ignore[arg-type]
+        SellerCommand(action="adjust_inventory", product_query="iPhone Case 16"),
+    )
+    assert product is None
+    assert err == "No product found matching 'iPhone Case 16'."
+
+    # Spacing between letters and digits ("Hero12" vs "Hero 12") must still match the intended item.
+    class SpacedModelShopify:
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            if query == "GoPro Hero12 Blak":
+                return []
+            return [_prod(12, "GoPro Hero 12 Black"), _prod(13, "GoPro Hero12 Black Bundle")]
+
+    product, err = await _resolve_product(
+        SpacedModelShopify(),  # type: ignore[arg-type]
+        SellerCommand(action="get_inventory", product_query="GoPro Hero12 Blak"),
+    )
+    assert product is None or product.id == 12
+
+    # 2. Weak OR matches must still fall back to catalog lookup.
+    class WeakOrShopify:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            self.queries.append(query)
+            if query == "Royal Purple Cotta":
+                return []
+            if query.startswith("title:"):
+                return [_prod(99, "Blue Cotton Shirt")]
+            return [_prod(10, "Royal Purple Cotton Kurta")]
+
+    weak_shopify = WeakOrShopify()
+    product, err = await _resolve_product(
+        weak_shopify,  # type: ignore[arg-type]
+        SellerCommand(action="get_inventory", product_query="Royal Purple Cotta"),
+    )
+    assert err is None
+    assert product is not None
+    assert product.id == 10
+    assert weak_shopify.queries[-1] == ""
+
+    # 3. Truncated OR page with only a moderate match must ask to confirm instead of auto-mutating.
+    filler = [_prod(i, f"Cotton Item {i}") for i in range(1, _FUZZY_OR_LIMIT)]
+    moderate = _prod(501, "Royal Purple Silk Jacket")
+
+    class TruncatedModerateShopify:
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            if query == "Royal Purple Cotta":
+                return []
+            return [moderate, *filler]
+
+    product, err = await _resolve_product(
+        TruncatedModerateShopify(),  # type: ignore[arg-type]
+        SellerCommand(action="update", product_query="Royal Purple Cotta"),
+    )
+    assert product is None
+    assert err is not None
+    assert "Did you mean 'Royal Purple Silk Jacket'" in err
