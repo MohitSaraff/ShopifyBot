@@ -1,12 +1,15 @@
 """FastAPI webhook server for Meta WhatsApp Cloud API -> Shopify Admin API."""
 
 import asyncio
+import base64
 import hmac
 import json
 import logging
 import re
+import secrets
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any
 
 import uvicorn
@@ -33,7 +36,7 @@ from shopify_bot.shopify import (
     description_to_html,
 )
 from shopify_bot.store import LinkedMerchant, MerchantStore
-from shopify_bot.whatsapp import WhatsAppClient, verify_webhook_signature
+from shopify_bot.whatsapp import MediaFile, WhatsAppClient, verify_webhook_signature
 
 logger = logging.getLogger(__name__)
 
@@ -101,10 +104,60 @@ class PendingImageBuffer:
     def peek_count(self, sender: str) -> int:
         return len(self._prune_sender(sender, time.monotonic()))
 
+    def peek_ids(self, sender: str) -> list[str]:
+        return [mid for mid, _ in self._prune_sender(sender, time.monotonic())]
+
     def pop_all(self, sender: str) -> list[str]:
         entries = self._prune_sender(sender, time.monotonic())
         self._buffers.pop(sender, None)
         return [mid for mid, _ in entries]
+
+
+@dataclass(frozen=True)
+class PendingConfirmation:
+    """A destructive action awaiting WhatsApp button confirmation from the sender."""
+
+    product_id: int
+    title: str
+    status: str
+
+
+class PendingConfirmationBuffer:
+    """Bounded TTL store for pending interactive Confirm/Cancel actions."""
+
+    def __init__(self, *, ttl_seconds: int = 300, max_entries: int = 1000) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._max_entries = max_entries
+        self._items: OrderedDict[tuple[str, str], tuple[PendingConfirmation, float]] = OrderedDict()
+
+    def _prune(self, now: float) -> None:
+        cutoff = now - self._ttl_seconds
+        while self._items:
+            _, (_, ts) = next(iter(self._items.items()))
+            if ts < cutoff:
+                self._items.popitem(last=False)
+            else:
+                break
+
+    def create(self, sender: str, action: PendingConfirmation) -> str:
+        now = time.monotonic()
+        self._prune(now)
+        token = secrets.token_hex(6)
+        self._items[(sender, token)] = (action, now)
+        while len(self._items) > self._max_entries:
+            self._items.popitem(last=False)
+        return token
+
+    def pop(self, sender: str, token: str) -> PendingConfirmation | None:
+        now = time.monotonic()
+        self._prune(now)
+        entry = self._items.pop((sender, token), None)
+        if entry is None:
+            return None
+        action, ts = entry
+        if ts < now - self._ttl_seconds:
+            return None
+        return action
 
 
 def _extract_messages(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -267,13 +320,24 @@ def _build_create_variants_and_options(
 
 
 async def _download_media_attachments(
-    whatsapp: WhatsAppClient, media_ids: list[str]
+    whatsapp: WhatsAppClient,
+    media_ids: list[str],
+    cache: dict[str, MediaFile] | None = None,
 ) -> list[dict[str, str]]:
     images: list[dict[str, str]] = []
     for media_id in media_ids:
-        media = await whatsapp.download_media(media_id)
+        media = cache.get(media_id) if cache is not None else None
+        if media is None:
+            media = await whatsapp.download_media(media_id)
+            if cache is not None:
+                cache[media_id] = media
         images.append(build_image_attachment(media.content, filename=media.filename))
     return images
+
+
+def _media_to_data_url(media: MediaFile) -> str:
+    b64 = base64.b64encode(media.content).decode("ascii")
+    return f"data:{media.mime_type};base64,{b64}"
 
 
 async def process_whatsapp_message(
@@ -283,6 +347,8 @@ async def process_whatsapp_message(
     semaphore: asyncio.Semaphore | None = None,
     llm_parser: OpenAICommandParser | None = None,
     image_buffer: PendingImageBuffer | None = None,
+    confirm_buffer: PendingConfirmationBuffer | None = None,
+    auto_publish_online_store: bool = False,
 ) -> None:
     """Handle one incoming WhatsApp message end-to-end without aborting batch siblings."""
     try:
@@ -294,6 +360,8 @@ async def process_whatsapp_message(
                     shopify,
                     llm_parser=llm_parser,
                     image_buffer=image_buffer,
+                    confirm_buffer=confirm_buffer,
+                    auto_publish_online_store=auto_publish_online_store,
                 )
             return
         await _process_whatsapp_message_inner(
@@ -302,6 +370,8 @@ async def process_whatsapp_message(
             shopify,
             llm_parser=llm_parser,
             image_buffer=image_buffer,
+            confirm_buffer=confirm_buffer,
+            auto_publish_online_store=auto_publish_online_store,
         )
     except Exception:
         logger.exception("Unhandled error while processing WhatsApp message %s", message.get("id"))
@@ -312,13 +382,62 @@ async def _parse_incoming_command(
     *,
     has_image: bool,
     llm_parser: OpenAICommandParser | None,
+    image_data_urls: list[str] | None = None,
 ) -> SellerCommand:
     """Parse caption/text using deterministic pipe format first, then optional OpenAI parser."""
     if is_legacy_pipe_format(text):
         return command_from_structured(parse_product_caption(text))
     if llm_parser is not None:
-        return await llm_parser.parse(text or "", has_image=has_image)
+        return await llm_parser.parse(
+            text or "",
+            has_image=has_image,
+            image_data_urls=image_data_urls,
+        )
     return command_from_structured(parse_product_caption(text))
+
+
+async def _handle_interactive_reply(
+    whatsapp: WhatsAppClient,
+    shopify: ShopifyClient,
+    sender: str,
+    message: dict[str, Any],
+    confirm_buffer: PendingConfirmationBuffer | None,
+) -> None:
+    interactive = message.get("interactive") or {}
+    button_reply = interactive.get("button_reply") or {}
+    btn_id = str(button_reply.get("id") or "")
+    if ":" not in btn_id or confirm_buffer is None:
+        await _safe_reply(whatsapp, sender, "Unsupported interactive selection.")
+        return
+
+    verb, token = btn_id.split(":", 1)
+    pending = confirm_buffer.pop(sender, token)
+    if pending is None:
+        await _safe_reply(whatsapp, sender, "That confirmation has expired or was already handled.")
+        return
+
+    if verb == "cancel":
+        await _safe_reply(whatsapp, sender, f"Cancelled — '{pending.title}' was not modified.")
+        return
+
+    if verb == "confirm":
+        try:
+            updated = await shopify.set_product_status(pending.product_id, pending.status)
+        except ShopifyError as exc:
+            logger.error("Shopify confirmed status update failed: %s", exc)
+            await _safe_reply(whatsapp, sender, f"Shopify error: {exc}")
+            return
+        await _safe_reply(
+            whatsapp,
+            sender,
+            f"Product status updated!\n"
+            f"Name: {updated.title}\n"
+            f"Status: {pending.status}\n"
+            f"Admin URL: {updated.admin_url}",
+        )
+        return
+
+    await _safe_reply(whatsapp, sender, "Unsupported confirmation action.")
 
 
 async def _process_whatsapp_message_inner(
@@ -328,13 +447,20 @@ async def _process_whatsapp_message_inner(
     *,
     llm_parser: OpenAICommandParser | None = None,
     image_buffer: PendingImageBuffer | None = None,
+    confirm_buffer: PendingConfirmationBuffer | None = None,
+    auto_publish_online_store: bool = False,
 ) -> None:
     sender = str(message["from"])
     msg_type = message.get("type")
     usage_text = NATURAL_USAGE_HELP if llm_parser is not None else USAGE_HELP
 
+    if msg_type == "interactive":
+        await _handle_interactive_reply(whatsapp, shopify, sender, message, confirm_buffer)
+        return
+
     raw_text: str | None = None
     current_media_id: str | None = None
+    downloaded_cache: dict[str, MediaFile] = {}
 
     if msg_type == "image":
         image_obj = message.get("image") or {}
@@ -352,11 +478,41 @@ async def _process_whatsapp_message_inner(
                 whatsapp,
                 sender,
                 f"Photo saved ({count} ready). "
-                "Send more photos or send your product details to publish.",
+                "Send more photos or send your product details (text or voice note) to publish.",
             )
             return
     elif msg_type == "text":
         raw_text = (message.get("text") or {}).get("body")
+    elif msg_type == "audio":
+        audio_obj = message.get("audio") or {}
+        audio_id = audio_obj.get("id")
+        if not audio_id:
+            await _safe_reply(
+                whatsapp, sender, "Could not read the voice note ID. Please try again."
+            )
+            return
+        if llm_parser is None:
+            await _safe_reply(
+                whatsapp,
+                sender,
+                "Voice notes require AI parsing (configure AI_GATEWAY_API_KEY or OPENAI_API_KEY).",
+            )
+            return
+        try:
+            audio_media = await whatsapp.download_media(str(audio_id))
+            raw_text = await llm_parser.transcribe_audio(
+                audio_media.content,
+                filename=audio_media.filename,
+                mime_type=audio_media.mime_type,
+            )
+        except Exception as exc:
+            logger.error("Voice note transcription failed: %s", exc)
+            await _safe_reply(
+                whatsapp,
+                sender,
+                "Could not transcribe your voice note right now. Please try again or send text.",
+            )
+            return
     else:
         await _safe_reply(
             whatsapp,
@@ -368,12 +524,56 @@ async def _process_whatsapp_message_inner(
     buffered_count = image_buffer.peek_count(sender) if image_buffer is not None else 0
     has_any_image = bool(current_media_id) or buffered_count > 0
 
+    vision_urls: list[str] | None = None
+    if current_media_id and llm_parser is not None and not is_legacy_pipe_format(raw_text):
+        try:
+            media = await whatsapp.download_media(str(current_media_id))
+            downloaded_cache[str(current_media_id)] = media
+            vision_urls = [_media_to_data_url(media)]
+        except Exception as exc:
+            logger.warning("Could not prefetch image for vision parsing: %s", exc)
+
     try:
         command = await _parse_incoming_command(
             raw_text,
             has_image=has_any_image,
             llm_parser=llm_parser,
+            image_data_urls=vision_urls,
         )
+        # If seller sent buffered photo(s) earlier and now sent minimal details (e.g. just a price
+        # or title + price), inspect the buffered photo(s) with Vision to infer missing details.
+        needs_vision_inference = bool(
+            command.clarification
+            or command.action == "help"
+            or (
+                command.action == "create"
+                and (not command.title or not command.description or not command.product_type)
+            )
+        )
+        if (
+            llm_parser is not None
+            and not vision_urls
+            and buffered_count > 0
+            and image_buffer is not None
+            and not is_legacy_pipe_format(raw_text)
+            and needs_vision_inference
+        ):
+            buf_ids = image_buffer.peek_ids(sender)[:3]
+            buf_urls: list[str] = []
+            for mid in buf_ids:
+                try:
+                    m = downloaded_cache.get(mid) or await whatsapp.download_media(mid)
+                    downloaded_cache[mid] = m
+                    buf_urls.append(_media_to_data_url(m))
+                except Exception as exc:
+                    logger.warning("Could not prefetch buffered image for vision: %s", exc)
+            if buf_urls:
+                command = await _parse_incoming_command(
+                    raw_text,
+                    has_image=True,
+                    llm_parser=llm_parser,
+                    image_data_urls=buf_urls,
+                )
     except ParseError as exc:
         await _safe_reply(whatsapp, sender, str(exc))
         return
@@ -416,7 +616,7 @@ async def _process_whatsapp_message_inner(
     images: list[dict[str, str]] | None = None
     if media_ids:
         try:
-            images = await _download_media_attachments(whatsapp, media_ids)
+            images = await _download_media_attachments(whatsapp, media_ids, cache=downloaded_cache)
         except Exception as exc:
             logger.error("WhatsApp media download failed: %s", exc)
             await _safe_reply(
@@ -428,9 +628,24 @@ async def _process_whatsapp_message_inner(
 
     try:
         if command.action == "create":
-            await _handle_create(whatsapp, shopify, sender, command, images)
+            await _handle_create(
+                whatsapp,
+                shopify,
+                sender,
+                command,
+                images,
+                auto_publish_online_store=auto_publish_online_store,
+            )
         elif command.action == "update":
-            await _handle_update(whatsapp, shopify, sender, command, images)
+            await _handle_update(
+                whatsapp,
+                shopify,
+                sender,
+                command,
+                images,
+                confirm_buffer=confirm_buffer,
+                auto_publish_online_store=auto_publish_online_store,
+            )
         elif command.action == "set_inventory":
             await _handle_inventory_change(whatsapp, shopify, sender, command, mode="set")
         elif command.action == "adjust_inventory":
@@ -438,7 +653,14 @@ async def _process_whatsapp_message_inner(
         elif command.action == "get_inventory":
             await _handle_get_inventory(whatsapp, shopify, sender, command)
         elif command.action == "set_status":
-            await _handle_set_status(whatsapp, shopify, sender, command)
+            await _handle_set_status(
+                whatsapp,
+                shopify,
+                sender,
+                command,
+                confirm_buffer=confirm_buffer,
+                auto_publish_online_store=auto_publish_online_store,
+            )
     except ShopifyError as exc:
         logger.error("Shopify API error: %s", exc)
         await _safe_reply(whatsapp, sender, f"Could not save product to Shopify: {exc}")
@@ -457,6 +679,8 @@ async def _handle_create(
     sender: str,
     command: SellerCommand,
     images: list[dict[str, str]] | None,
+    *,
+    auto_publish_online_store: bool = False,
 ) -> None:
     if not command.title or not command.price:
         await _safe_reply(
@@ -535,6 +759,12 @@ async def _handle_create(
                 "(ensure read_shipping & write_shipping scopes)."
             )
 
+    published_online_store = False
+    if auto_publish_online_store and (command.status or "active") == "active":
+        published_online_store, pub_note = await shopify.publish_to_online_store(product.id)
+        if not published_online_store and pub_note:
+            notes.append(f"Note: {pub_note}")
+
     lines = [
         "Product created!",
         f"Name: {product.title}",
@@ -544,6 +774,8 @@ async def _handle_create(
     ]
     if command.status:
         lines.append(f"Status: {command.status}")
+    if published_online_store:
+        lines.append("Online Store: Published")
     if images and len(images) > 1:
         lines.append(f"Photos: {len(images)}")
     if stock_summary:
@@ -566,11 +798,17 @@ async def _handle_update(
     sender: str,
     command: SellerCommand,
     images: list[dict[str, str]] | None,
+    *,
+    confirm_buffer: PendingConfirmationBuffer | None = None,
+    auto_publish_online_store: bool = False,
 ) -> None:
     target, err = await _resolve_product(shopify, command)
     if err or target is None:
         await _safe_reply(whatsapp, sender, err or "Product not found.")
         return
+
+    defer_archive = command.status == "archived" and confirm_buffer is not None
+    effective_status = None if defer_archive else command.status
 
     variant_patch: dict[str, Any] = {}
     if command.price is not None:
@@ -595,7 +833,7 @@ async def _handle_update(
             command.vendor,
             command.product_type,
             command.tags or None,
-            command.status,
+            effective_status,
         )
     )
 
@@ -621,7 +859,7 @@ async def _handle_update(
                 vendor=command.vendor,
                 product_type=command.product_type,
                 tags=command.tags or None,
-                status=command.status,
+                status=effective_status,
             )
             try:
                 await shopify.update_variant(matched_variant_id, variant_patch)
@@ -630,7 +868,7 @@ async def _handle_update(
         else:
             await shopify.update_variant(matched_variant_id, variant_patch)
             product = target
-    else:
+    elif has_product_fields or variant_patch:
         product = await shopify.update_product(
             target.id,
             title=command.title,
@@ -640,8 +878,10 @@ async def _handle_update(
             vendor=command.vendor,
             product_type=command.product_type,
             tags=command.tags or None,
-            status=command.status,
+            status=effective_status,
         )
+    else:
+        product = target
 
     linked_collections: list[str] = []
     if command.collections:
@@ -676,6 +916,30 @@ async def _handle_update(
                 "(ensure read_shipping & write_shipping scopes)."
             )
 
+    published_online_store = False
+    if auto_publish_online_store and effective_status == "active":
+        published_online_store, pub_note = await shopify.publish_to_online_store(product.id)
+        if not published_online_store and pub_note:
+            notes.append(f"Note: {pub_note}")
+
+    if defer_archive and confirm_buffer is not None:
+        token = confirm_buffer.create(
+            sender,
+            PendingConfirmation(product_id=product.id, title=product.title, status="archived"),
+        )
+        prefix = "Product details updated. " if (has_product_fields or variant_patch) else ""
+        try:
+            await whatsapp.send_interactive_buttons(
+                sender,
+                f"{prefix}Archive '{product.title}' (ID: {product.id})?\n"
+                "This hides the product from your storefront and active catalog.",
+                [(f"confirm:{token}", "Confirm Archive"), (f"cancel:{token}", "Cancel")],
+            )
+            return
+        except Exception as exc:
+            logger.warning("Interactive button send failed, falling back to text: %s", exc)
+            notes.append("Note: Archive confirmation button failed; product was not archived.")
+
     price_display = command.price or (
         str((product.raw.get("variants") or [{}])[0].get("price", ""))
     )
@@ -685,6 +949,8 @@ async def _handle_update(
         f"Price: {price_display}",
         f"ID: {product.id}",
     ]
+    if published_online_store:
+        lines.append("Online Store: Published")
     if linked_collections:
         lines.append(f"Collections: {', '.join(linked_collections)}")
     if matched_profile:
@@ -790,6 +1056,9 @@ async def _handle_set_status(
     shopify: ShopifyClient,
     sender: str,
     command: SellerCommand,
+    *,
+    confirm_buffer: PendingConfirmationBuffer | None = None,
+    auto_publish_online_store: bool = False,
 ) -> None:
     if not command.status:
         await _safe_reply(whatsapp, sender, "Please specify active, draft, or archived.")
@@ -799,15 +1068,41 @@ async def _handle_set_status(
         await _safe_reply(whatsapp, sender, err or "Product not found.")
         return
 
+    if command.status == "archived" and confirm_buffer is not None:
+        token = confirm_buffer.create(
+            sender,
+            PendingConfirmation(product_id=target.id, title=target.title, status="archived"),
+        )
+        try:
+            await whatsapp.send_interactive_buttons(
+                to=sender,
+                body=(
+                    f"Archive '{target.title}' (ID: {target.id})?\n"
+                    "This hides the product from your store."
+                ),
+                buttons=[
+                    (f"confirm:{token}", "Confirm Archive"),
+                    (f"cancel:{token}", "Cancel"),
+                ],
+            )
+        except Exception:
+            logger.exception("Failed to send WhatsApp confirmation buttons to %s", sender)
+        return
+
     updated = await shopify.set_product_status(target.id, command.status)
-    await _safe_reply(
-        whatsapp,
-        sender,
-        f"Product status updated!\n"
-        f"Name: {updated.title}\n"
-        f"Status: {command.status}\n"
-        f"Admin URL: {updated.admin_url}",
-    )
+    lines = [
+        "Product status updated!",
+        f"Name: {updated.title}",
+        f"Status: {command.status}",
+    ]
+    if auto_publish_online_store and command.status == "active":
+        published, pub_note = await shopify.publish_to_online_store(updated.id)
+        if published:
+            lines.append("Online Store: Published")
+        elif pub_note:
+            lines.append(f"Note: {pub_note}")
+    lines.append(f"Admin URL: {updated.admin_url}")
+    await _safe_reply(whatsapp, sender, "\n".join(lines))
 
 
 async def _send_pairing_reply(
@@ -882,6 +1177,7 @@ def create_app(
     deduplicator: MessageDeduplicator | None = None
     upload_semaphore: asyncio.Semaphore | None = None
     pending_images: PendingImageBuffer | None = None
+    pending_confirmations = PendingConfirmationBuffer()
 
     def _get_merchant_store(cfg: Settings) -> MerchantStore | None:
         nonlocal cached_store
@@ -932,6 +1228,9 @@ def create_app(
                 api_key=cfg.openai_api_key,
                 model=cfg.openai_model,
                 base_url=cfg.openai_base_url,
+                transcription_model=cfg.openai_transcription_model,
+                transcription_api_key=cfg.openai_transcription_api_key,
+                transcription_base_url=cfg.openai_transcription_base_url,
             )
         return cached_llm_parser
 
@@ -1096,6 +1395,8 @@ def create_app(
                     semaphore,
                     parser,
                     img_buf,
+                    pending_confirmations,
+                    cfg.shopify_auto_publish_online_store,
                 )
 
         result: dict[str, Any] = {"status": "ok", "queued": total_queued}

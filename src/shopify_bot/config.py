@@ -86,6 +86,10 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     openai_model: str = ""
     openai_base_url: str = ""
+    openai_transcription_api_key: str = ""
+    openai_transcription_base_url: str = ""
+    openai_transcription_model: str = "whisper-1"
+    shopify_auto_publish_online_store: bool = False
 
     # Optional self-serve Shopify OAuth & persistent database onboarding
     database_url: str = ""
@@ -175,6 +179,18 @@ class Settings(BaseSettings):
         )
         self.openai_model = self.openai_model.strip() or default_model
         self.openai_base_url = (self.openai_base_url.strip() or default_base_url).rstrip("/")
+        self.openai_transcription_api_key = self.openai_transcription_api_key.strip()
+        self.openai_transcription_base_url = self.openai_transcription_base_url.strip().rstrip("/")
+        self.openai_transcription_model = self.openai_transcription_model.strip() or "whisper-1"
+        if self.openai_transcription_base_url:
+            parsed_tr = urlparse(self.openai_transcription_base_url)
+            tr_host = (parsed_tr.hostname or "").lower()
+            is_local_tr = tr_host in ("localhost", "127.0.0.1", "::1")
+            if parsed_tr.scheme != "https" and not (parsed_tr.scheme == "http" and is_local_tr):
+                raise ValueError(
+                    "OPENAI_TRANSCRIPTION_BASE_URL must use https:// for remote endpoints "
+                    "(http:// is only allowed for localhost/127.0.0.1)."
+                )
         if self.openai_api_key:
             parsed_url = urlparse(self.openai_base_url)
             host = (parsed_url.hostname or "").lower()

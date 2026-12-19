@@ -128,6 +128,10 @@ Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
 | `OPENAI_API_KEY` | Optional (Phase 1) | `""` | Direct OpenAI API key (or OpenAI-compatible key) for natural-language commands |
 | `OPENAI_MODEL` | No | `openai/gpt-4o-mini` / `gpt-4o-mini` | Model override for structured command extraction |
 | `OPENAI_BASE_URL` | No | Gateway or OpenAI URL | OpenAI-compatible API base URL override (must use `https://` for remote hosts) |
+| `OPENAI_TRANSCRIPTION_API_KEY` | No | `OPENAI_API_KEY` | Dedicated API key for `/audio/transcriptions` (needed when using Vercel AI Gateway for chat) |
+| `OPENAI_TRANSCRIPTION_BASE_URL` | No | `OPENAI_BASE_URL` | Dedicated OpenAI-compatible base URL for voice notes (e.g. `https://api.openai.com/v1` or Groq) |
+| `OPENAI_TRANSCRIPTION_MODEL` | No | `whisper-1` | Audio transcription model used for incoming WhatsApp voice notes |
+| `SHOPIFY_AUTO_PUBLISH_ONLINE_STORE` | No | `false` | When `true`, also publishes `active` products to the Online Store channel (`read_publications,write_publications`) |
 | `DATABASE_URL` | Optional (Self-serve OAuth) | `""` | SQLite (`sqlite:///./shopify_bot.db`) or PostgreSQL (`postgresql://...`) URL for persistent OAuth stores |
 | `APP_BASE_URL` | Optional (Self-serve OAuth) | `""` | Public HTTPS URL of your server (e.g. `https://shopify-bot-dfpm.onrender.com`) for Shopify OAuth callbacks |
 | `SHOPIFY_OAUTH_CLIENT_ID` | Optional (Self-serve OAuth) | `""` | Shopify Partner / Public OAuth app Client ID |

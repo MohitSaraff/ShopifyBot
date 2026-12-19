@@ -165,6 +165,11 @@ Rules:
    "Sold 2 Purple Cotton Kurta M offline" or "Update Blue Linen Shirt L price to 2499"), put ONLY
    the product name in `product_query` ("Purple Cotton Kurta") and put the variant in
    `variant_query` ("M" / "L").
+9. When product photo(s) are provided with the message, inspect the image(s) to infer a clean,
+   accurate `title`, concise 1-2 sentence SEO `description`, `product_type`, and relevant `tags`
+   whenever the seller omitted them (e.g. if they only typed a price like "2499" or
+   "2999 sizes S/M/L").
+   Never ask for clarification on title/description if you can clearly infer them from the photo.
 """
 
 _RESPONSE_SCHEMA: dict[str, Any] = {
@@ -285,6 +290,9 @@ class OpenAICommandParser:
         api_key: str,
         model: str = "gpt-4o-mini",
         base_url: str = "https://api.openai.com/v1",
+        transcription_model: str = "whisper-1",
+        transcription_api_key: str = "",
+        transcription_base_url: str = "",
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         cleaned_url = base_url.strip().rstrip("/")
@@ -299,36 +307,109 @@ class OpenAICommandParser:
         self.api_key = api_key.strip()
         self.model = model.strip() or "gpt-4o-mini"
         self.base_url = cleaned_url
+        self.transcription_model = transcription_model.strip() or "whisper-1"
+        self.transcription_api_key = transcription_api_key.strip() or self.api_key
+        cleaned_tr_url = transcription_base_url.strip().rstrip("/") or cleaned_url
+        tr_parsed = urlparse(cleaned_tr_url)
+        tr_host = (tr_parsed.hostname or "").lower()
+        is_local_tr = tr_host in ("localhost", "127.0.0.1", "::1")
+        if tr_parsed.scheme != "https" and not (tr_parsed.scheme == "http" and is_local_tr):
+            raise ValueError(
+                "OPENAI_TRANSCRIPTION_BASE_URL must use https:// for remote endpoints "
+                "(http:// is only allowed for localhost/127.0.0.1)."
+            )
+        self.transcription_base_url = cleaned_tr_url
         self._http_client = http_client
 
-    async def parse(self, text: str, *, has_image: bool = False) -> SellerCommand:
-        """Parse a seller's natural-language WhatsApp message into a SellerCommand."""
+    async def transcribe_audio(
+        self,
+        audio_bytes: bytes,
+        *,
+        filename: str = "voice.ogg",
+        mime_type: str = "audio/ogg",
+    ) -> str:
+        """Transcribe a WhatsApp voice note via OpenAI-compatible /audio/transcriptions."""
+        if (urlparse(self.transcription_base_url).hostname or "").lower() == "ai-gateway.vercel.sh":
+            raise LLMParserError(
+                "Vercel AI Gateway does not host /audio/transcriptions. "
+                "Set OPENAI_TRANSCRIPTION_API_KEY and OPENAI_TRANSCRIPTION_BASE_URL "
+                "(e.g. https://api.openai.com/v1 or Groq Whisper) to enable voice notes."
+            )
+        url = f"{self.transcription_base_url}/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {self.transcription_api_key}"}
+        files = {"file": (filename, audio_bytes, mime_type)}
+        data = {"model": self.transcription_model}
+        try:
+            if self._http_client is not None:
+                resp = await self._http_client.post(url, data=data, files=files, headers=headers)
+            else:
+                async with httpx.AsyncClient(timeout=45.0) as client:
+                    resp = await client.post(url, data=data, files=files, headers=headers)
+        except httpx.HTTPError as exc:
+            raise LLMParserError(f"Audio transcription request failed: {exc}") from exc
+
+        if resp.is_error:
+            raise LLMParserError(f"Audio transcription API error ({resp.status_code}): {resp.text}")
+
+        try:
+            text = str(resp.json().get("text") or "").strip()
+        except (ValueError, AttributeError) as exc:
+            raise LLMParserError(f"Unexpected transcription response: {exc}") from exc
+        if not text:
+            raise LLMParserError("Could not understand the voice note (empty transcript).")
+        return text
+
+    async def parse(
+        self,
+        text: str,
+        *,
+        has_image: bool = False,
+        image_data_urls: list[str] | None = None,
+    ) -> SellerCommand:
+        """Parse a seller's WhatsApp message (and optional photos) into a SellerCommand."""
         if not text or not text.strip():
             return SellerCommand(action="help")
 
-        photo_flag = "yes" if has_image else "no"
+        photo_flag = "yes" if (has_image or image_data_urls) else "no"
         user_prompt = f"Has attached product photo(s): {photo_flag}\nMessage:\n{text.strip()}"
-        payload = {
-            "model": self.model,
-            "temperature": 0,
-            "response_format": _RESPONSE_SCHEMA,
-            "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-        }
+        if image_data_urls:
+            user_content: Any = [
+                {"type": "text", "text": user_prompt},
+                *[
+                    {"type": "image_url", "image_url": {"url": url, "detail": "low"}}
+                    for url in image_data_urls[:3]
+                ],
+            ]
+        else:
+            user_content = user_prompt
+
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
         url = f"{self.base_url}/chat/completions"
 
-        try:
+        async def _post_completion(content: Any) -> httpx.Response:
+            req_payload = {
+                "model": self.model,
+                "temperature": 0,
+                "response_format": _RESPONSE_SCHEMA,
+                "messages": [
+                    {"role": "system", "content": _SYSTEM_PROMPT},
+                    {"role": "user", "content": content},
+                ],
+            }
             if self._http_client is not None:
-                resp = await self._http_client.post(url, json=payload, headers=headers)
-            else:
-                async with httpx.AsyncClient(timeout=30.0) as client:
-                    resp = await client.post(url, json=payload, headers=headers)
+                return await self._http_client.post(url, json=req_payload, headers=headers)
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                return await client.post(url, json=req_payload, headers=headers)
+
+        try:
+            resp = await _post_completion(user_content)
+            # Text-only models reject multimodal image_url blocks with 400/422;
+            # fall back gracefully to the text-only prompt so captions still succeed.
+            if image_data_urls and resp.status_code in (400, 422):
+                resp = await _post_completion(user_prompt)
         except httpx.HTTPError as exc:
             raise LLMParserError(f"OpenAI request failed: {exc}") from exc
 
