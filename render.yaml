@@ -47,3 +47,15 @@ services:
         sync: false
       - key: OPENAI_BASE_URL
         sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: APP_BASE_URL
+        sync: false
+      - key: SHOPIFY_OAUTH_CLIENT_ID
+        sync: false
+      - key: SHOPIFY_OAUTH_CLIENT_SECRET
+        sync: false
+      - key: WHATSAPP_BOT_NUMBER
+        sync: false
+      - key: TOKEN_ENCRYPTION_KEY
+        sync: false

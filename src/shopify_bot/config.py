@@ -87,6 +87,17 @@ class Settings(BaseSettings):
     openai_model: str = ""
     openai_base_url: str = ""
 
+    # Optional self-serve Shopify OAuth & persistent database onboarding
+    database_url: str = ""
+    app_base_url: str = ""
+    shopify_oauth_client_id: str = ""
+    shopify_oauth_client_secret: str = ""
+    shopify_oauth_scopes: str = (
+        "write_products,read_products,write_inventory,read_locations,read_shipping,write_shipping"
+    )
+    whatsapp_bot_number: str = ""
+    token_encryption_key: str = ""
+
     host: str = "0.0.0.0"
     port: int = 8000
 
@@ -125,6 +136,36 @@ class Settings(BaseSettings):
         self.merchants_json = self.merchants_json.strip()
         self.ai_gateway_api_key = self.ai_gateway_api_key.strip()
         self.openai_api_key = self.openai_api_key.strip()
+        self.database_url = self.database_url.strip()
+        self.app_base_url = self.app_base_url.strip().rstrip("/")
+        self.shopify_oauth_client_id = self.shopify_oauth_client_id.strip()
+        self.shopify_oauth_client_secret = self.shopify_oauth_client_secret.strip()
+        self.shopify_oauth_scopes = self.shopify_oauth_scopes.strip() or (
+            "write_products,read_products,write_inventory,"
+            "read_locations,read_shipping,write_shipping"
+        )
+        self.whatsapp_bot_number = normalize_phone(self.whatsapp_bot_number)
+        self.token_encryption_key = self.token_encryption_key.strip()
+        if bool(self.shopify_oauth_client_id) != bool(self.shopify_oauth_client_secret):
+            raise ValueError(
+                "SHOPIFY_OAUTH_CLIENT_ID and SHOPIFY_OAUTH_CLIENT_SECRET must both be set together"
+            )
+        if self.shopify_oauth_client_id and not self.database_url:
+            raise ValueError(
+                "DATABASE_URL must be explicitly configured when Shopify OAuth is enabled "
+                "(use PostgreSQL in production so OAuth installs survive deploys)"
+            )
+        if self.app_base_url:
+            parsed_app_url = urlparse(self.app_base_url)
+            app_host = (parsed_app_url.hostname or "").lower()
+            is_local_app = app_host in ("localhost", "127.0.0.1", "::1")
+            if parsed_app_url.scheme != "https" and not (
+                parsed_app_url.scheme == "http" and is_local_app
+            ):
+                raise ValueError(
+                    "APP_BASE_URL must use https:// for remote deployments "
+                    "(http:// is only allowed for localhost/127.0.0.1)."
+                )
         using_gateway = bool(self.ai_gateway_api_key and not self.openai_api_key)
         if using_gateway:
             self.openai_api_key = self.ai_gateway_api_key
@@ -201,15 +242,22 @@ class Settings(BaseSettings):
             for sender in unmapped_senders:
                 merchant_map[sender] = default_merchant
 
-        if not merchant_map:
+        has_oauth_or_db = bool(
+            self.database_url or (self.shopify_oauth_client_id and self.shopify_oauth_client_secret)
+        )
+        if not merchant_map and not has_oauth_or_db:
             raise ValueError(
-                "Configure either single-merchant (WHATSAPP_ALLOWED_SENDERS + SHOPIFY_*) "
-                "or multi-merchant MERCHANTS_JSON"
+                "Configure single-merchant (WHATSAPP_ALLOWED_SENDERS + SHOPIFY_*), "
+                "multi-merchant MERCHANTS_JSON, or self-serve OAuth/DATABASE_URL"
             )
 
         self.whatsapp_allowed_senders = ",".join(merchant_map.keys())
         self._merchant_map = merchant_map
         return self
+
+    @property
+    def oauth_enabled(self) -> bool:
+        return bool(self.shopify_oauth_client_id and self.shopify_oauth_client_secret)
 
     @property
     def merchant_map(self) -> dict[str, MerchantConfig]:
