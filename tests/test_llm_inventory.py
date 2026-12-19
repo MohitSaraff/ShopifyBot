@@ -1,0 +1,833 @@
+"""Tests for Phase 1 natural-language OpenAI parsing, multi-photo batching, and inventory ops."""
+
+import hashlib
+import hmac
+import json
+from typing import Any
+
+import httpx
+import pytest
+import respx
+from fastapi.testclient import TestClient
+
+from shopify_bot.app import create_app
+from shopify_bot.config import Settings
+from shopify_bot.llm_parser import OpenAICommandParser
+
+DEFAULT_APP_SECRET = "test-app-secret"
+
+
+def _make_llm_settings() -> Settings:
+    return Settings(
+        whatsapp_verify_token="verify-secret",
+        whatsapp_access_token="wa-token",
+        whatsapp_phone_number_id="100200300",
+        whatsapp_app_secret=DEFAULT_APP_SECRET,
+        whatsapp_allowed_senders="15551234567",
+        shopify_store_domain="demo-store.myshopify.com",
+        shopify_access_token="shpat_test_token",
+        openai_api_key="sk-test-key",
+        openai_model="gpt-4o-mini",
+    )
+
+
+def _post_signed(client: TestClient, payload: dict[str, Any]) -> httpx.Response:
+    raw = json.dumps(payload).encode("utf-8")
+    sig = "sha256=" + hmac.new(DEFAULT_APP_SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    return client.post(
+        "/webhook",
+        content=raw,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": sig},
+    )
+
+
+def _msg_payload(msg: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "object": "whatsapp_business_account",
+        "entry": [
+            {
+                "id": "entry-1",
+                "changes": [{"field": "messages", "value": {"messages": [msg]}}],
+            }
+        ],
+    }
+
+
+def _openai_json_response(command_dict: dict[str, Any]) -> httpx.Response:
+    base = {
+        "action": "help",
+        "product_id": None,
+        "product_query": None,
+        "title": None,
+        "description": None,
+        "price": None,
+        "compare_at_price": None,
+        "vendor": None,
+        "product_type": None,
+        "tags": [],
+        "collections": [],
+        "status": None,
+        "options": [],
+        "variants": [],
+        "inventory_quantity": None,
+        "inventory_delta": None,
+        "variant_query": None,
+        "weight": None,
+        "weight_unit": None,
+        "requires_shipping": None,
+        "shipping_profile": None,
+        "clarification": None,
+    }
+    base.update(command_dict)
+    return httpx.Response(
+        200,
+        json={"choices": [{"message": {"content": json.dumps(base)}}]},
+    )
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_openai_parser_extracts_rich_create_command() -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=_openai_json_response(
+            {
+                "action": "create",
+                "title": "Purple Cotton Kurta",
+                "description": "Handwoven breathable purple cotton kurta.",
+                "price": "₹2,999",
+                "compare_at_price": "₹3,999",
+                "collections": ["Men's Ethnic"],
+                "tags": ["kurta", "cotton"],
+                "status": "active",
+                "options": ["Size"],
+                "variants": [
+                    {
+                        "option1": "S",
+                        "option2": None,
+                        "price": "2999.00",
+                        "compare_at_price": "3999.00",
+                        "sku": "PK-S",
+                        "inventory_quantity": 10,
+                        "weight": 400,
+                        "weight_unit": "g",
+                        "requires_shipping": True,
+                    },
+                    {
+                        "option1": "M",
+                        "option2": None,
+                        "price": "2999.00",
+                        "compare_at_price": "3999.00",
+                        "sku": "PK-M",
+                        "inventory_quantity": 10,
+                        "weight": 400,
+                        "weight_unit": "g",
+                        "requires_shipping": True,
+                    },
+                ],
+                "weight": 400,
+                "weight_unit": "g",
+                "requires_shipping": True,
+                "shipping_profile": "India Only",
+            }
+        )
+    )
+
+    parser = OpenAICommandParser(api_key="sk-test")
+    cmd = await parser.parse(
+        "Purple Cotton Kurta, ₹2,999 (MRP 3,999), sizes S/M 10 each, Men's Ethnic, 400g",
+        has_image=True,
+    )
+    assert cmd.action == "create"
+    assert cmd.title == "Purple Cotton Kurta"
+    assert cmd.price == "2999.00"
+    assert cmd.compare_at_price == "3999.00"
+    assert cmd.options == ["Size"]
+    assert len(cmd.variants) == 2
+    assert cmd.variants[0].inventory_quantity == 10
+    assert cmd.shipping_profile == "India Only"
+
+
+@respx.mock
+def test_multi_photo_batch_and_rich_create_with_stock_collections_shipping() -> None:
+    # Media downloads for 2 buffered photos + 1 captioned photo
+    for idx in (1, 2, 3):
+        respx.get(f"https://graph.facebook.com/v21.0/m{idx}").mock(
+            return_value=httpx.Response(
+                200,
+                json={"url": f"https://lookaside.fbsbx.com/img/{idx}", "mime_type": "image/jpeg"},
+            )
+        )
+        respx.get(f"https://lookaside.fbsbx.com/img/{idx}").mock(
+            return_value=httpx.Response(200, content=f"img-{idx}".encode())
+        )
+
+    respx.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=_openai_json_response(
+            {
+                "action": "create",
+                "title": "Purple Cotton Kurta",
+                "description": "Breathable cotton kurta",
+                "price": "2999.00",
+                "compare_at_price": "3999.00",
+                "collections": ["Mens Ethnic"],
+                "status": "active",
+                "options": ["Size"],
+                "variants": [
+                    {
+                        "option1": "S",
+                        "option2": None,
+                        "price": "2999.00",
+                        "compare_at_price": "3999.00",
+                        "sku": None,
+                        "inventory_quantity": 5,
+                        "weight": 400,
+                        "weight_unit": "g",
+                        "requires_shipping": True,
+                    },
+                    {
+                        "option1": "M",
+                        "option2": None,
+                        "price": "2999.00",
+                        "compare_at_price": "3999.00",
+                        "sku": None,
+                        "inventory_quantity": 10,
+                        "weight": 400,
+                        "weight_unit": "g",
+                        "requires_shipping": True,
+                    },
+                ],
+                "shipping_profile": "India Only",
+            }
+        )
+    )
+
+    create_route = respx.post(
+        "https://demo-store.myshopify.com/admin/api/2024-10/products.json"
+    ).mock(
+        return_value=httpx.Response(
+            201,
+            json={
+                "product": {
+                    "id": 9001,
+                    "title": "Purple Cotton Kurta",
+                    "handle": "purple-cotton-kurta",
+                    "variants": [
+                        {"id": 11, "title": "S", "inventory_item_id": 501},
+                        {"id": 12, "title": "M", "inventory_item_id": 502},
+                    ],
+                }
+            },
+        )
+    )
+    for item_id in (501, 502):
+        respx.get(
+            f"https://demo-store.myshopify.com/admin/api/2024-10/inventory_levels.json?inventory_item_ids={item_id}"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={"inventory_levels": [{"inventory_item_id": item_id, "location_id": 77}]},
+            )
+        )
+    inv_set_route = respx.post(
+        "https://demo-store.myshopify.com/admin/api/2024-10/inventory_levels/set.json"
+    ).mock(
+        side_effect=[
+            httpx.Response(200, json={"inventory_level": {"available": 5}}),
+            httpx.Response(200, json={"inventory_level": {"available": 10}}),
+        ]
+    )
+    respx.get(
+        "https://demo-store.myshopify.com/admin/api/2024-10/custom_collections.json?limit=250"
+    ).mock(
+        return_value=httpx.Response(
+            200, json={"custom_collections": [{"id": 300, "title": "Mens Ethnic"}]}
+        )
+    )
+    collect_route = respx.post(
+        "https://demo-store.myshopify.com/admin/api/2024-10/collects.json"
+    ).mock(return_value=httpx.Response(201, json={"collect": {"id": 1}}))
+
+    gql_route = respx.post("https://demo-store.myshopify.com/admin/api/2024-10/graphql.json").mock(
+        side_effect=[
+            httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "deliveryProfiles": {
+                            "edges": [
+                                {
+                                    "node": {
+                                        "id": "gid://shopify/DeliveryProfile/88",
+                                        "name": "India Only",
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "deliveryProfileUpdate": {
+                            "profile": {
+                                "id": "gid://shopify/DeliveryProfile/88",
+                                "name": "India Only",
+                            },
+                            "userErrors": [],
+                        }
+                    }
+                },
+            ),
+        ]
+    )
+    reply_route = respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.r"}]})
+    )
+
+    app = create_app(settings=_make_llm_settings())
+    client = TestClient(app)
+
+    # 2 captionless photos buffered first
+    _post_signed(
+        client,
+        _msg_payload({"from": "15551234567", "id": "w1", "type": "image", "image": {"id": "m1"}}),
+    )
+    _post_signed(
+        client,
+        _msg_payload({"from": "15551234567", "id": "w2", "type": "image", "image": {"id": "m2"}}),
+    )
+    # 3rd photo with natural-language caption triggers publish with all 3 photos
+    resp = _post_signed(
+        client,
+        _msg_payload(
+            {
+                "from": "15551234567",
+                "id": "w3",
+                "type": "image",
+                "image": {
+                    "id": "m3",
+                    "caption": (
+                        "Purple Cotton Kurta, 2999 (MRP 3999), S:5 M:10, Mens Ethnic, India Only"
+                    ),
+                },
+            }
+        ),
+    )
+
+    assert resp.status_code == 200
+    assert create_route.call_count == 1
+    sent_product = json.loads(create_route.calls.last.request.content)["product"]
+    assert len(sent_product["images"]) == 3
+    assert sent_product["options"] == [{"name": "Size"}]
+    assert len(sent_product["variants"]) == 2
+    assert inv_set_route.call_count == 2
+    assert collect_route.call_count == 1
+    assert gql_route.call_count == 2
+
+    final_reply = json.loads(reply_route.calls.last.request.content)["text"]["body"]
+    assert "Photos: 3" in final_reply
+    assert "S: 5, M: 10" in final_reply
+    assert "Collections: Mens Ethnic" in final_reply
+    assert "Shipping: India Only" in final_reply
+
+
+@respx.mock
+def test_inventory_adjust_and_get_inventory_by_product_name() -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            _openai_json_response(
+                {
+                    "action": "adjust_inventory",
+                    "product_query": "Purple Cotton Kurta",
+                    "variant_query": "M",
+                    "inventory_delta": -2,
+                }
+            ),
+            _openai_json_response(
+                {
+                    "action": "get_inventory",
+                    "product_query": "Purple Cotton Kurta",
+                }
+            ),
+        ]
+    )
+    search_resp = httpx.Response(
+        200,
+        json={
+            "data": {
+                "products": {
+                    "edges": [
+                        {
+                            "node": {
+                                "legacyResourceId": "9001",
+                                "title": "Purple Cotton Kurta",
+                                "handle": "purple-cotton-kurta",
+                                "status": "ACTIVE",
+                                "variants": {
+                                    "edges": [
+                                        {
+                                            "node": {
+                                                "legacyResourceId": "11",
+                                                "title": "S",
+                                                "price": "2999.00",
+                                                "compareAtPrice": None,
+                                                "sku": "PK-S",
+                                                "inventoryQuantity": 5,
+                                                "inventoryItem": {"legacyResourceId": "501"},
+                                            }
+                                        },
+                                        {
+                                            "node": {
+                                                "legacyResourceId": "12",
+                                                "title": "M",
+                                                "price": "2999.00",
+                                                "compareAtPrice": None,
+                                                "sku": "PK-M",
+                                                "inventoryQuantity": 8,
+                                                "inventoryItem": {"legacyResourceId": "502"},
+                                            }
+                                        },
+                                    ]
+                                },
+                            }
+                        }
+                    ]
+                }
+            }
+        },
+    )
+    respx.post("https://demo-store.myshopify.com/admin/api/2024-10/graphql.json").mock(
+        side_effect=[search_resp, search_resp]
+    )
+    respx.get(
+        "https://demo-store.myshopify.com/admin/api/2024-10/inventory_levels.json?inventory_item_ids=502"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={"inventory_levels": [{"inventory_item_id": 502, "location_id": 77}]},
+        )
+    )
+    adjust_route = respx.post(
+        "https://demo-store.myshopify.com/admin/api/2024-10/inventory_levels/adjust.json"
+    ).mock(return_value=httpx.Response(200, json={"inventory_level": {"available": 8}}))
+    reply_route = respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.r"}]})
+    )
+
+    app = create_app(settings=_make_llm_settings())
+    client = TestClient(app)
+
+    _post_signed(
+        client,
+        _msg_payload(
+            {
+                "from": "15551234567",
+                "id": "w-adj",
+                "type": "text",
+                "text": {"body": "Sold 2 Purple Cotton Kurta M offline"},
+            }
+        ),
+    )
+    _post_signed(
+        client,
+        _msg_payload(
+            {
+                "from": "15551234567",
+                "id": "w-get",
+                "type": "text",
+                "text": {"body": "Stock of Purple Cotton Kurta?"},
+            }
+        ),
+    )
+
+    assert adjust_route.call_count == 1
+    adj_body = json.loads(adjust_route.calls.last.request.content)
+    assert adj_body == {"location_id": 77, "inventory_item_id": 502, "available_adjustment": -2}
+
+    replies = [json.loads(c.request.content)["text"]["body"] for c in reply_route.calls]
+    assert "Available Stock: 8" in replies[0]
+    assert "S: 5 in stock" in replies[1]
+    assert "M: 8 in stock" in replies[1]
+
+
+@respx.mock
+def test_set_status_and_disambiguation_when_multiple_products_match() -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(
+        side_effect=[
+            _openai_json_response(
+                {"action": "set_status", "product_query": "Kurta", "status": "draft"}
+            ),
+            _openai_json_response({"action": "set_status", "product_id": 9001, "status": "draft"}),
+        ]
+    )
+    respx.post("https://demo-store.myshopify.com/admin/api/2024-10/graphql.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "products": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "legacyResourceId": "9001",
+                                    "title": "Purple Kurta",
+                                    "handle": "purple-kurta",
+                                    "status": "ACTIVE",
+                                    "variants": {"edges": []},
+                                }
+                            },
+                            {
+                                "node": {
+                                    "legacyResourceId": "9002",
+                                    "title": "Blue Kurta",
+                                    "handle": "blue-kurta",
+                                    "status": "ACTIVE",
+                                    "variants": {"edges": []},
+                                }
+                            },
+                        ]
+                    }
+                }
+            },
+        )
+    )
+    respx.get("https://demo-store.myshopify.com/admin/api/2024-10/products/9001.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={"product": {"id": 9001, "title": "Purple Kurta", "handle": "purple-kurta"}},
+        )
+    )
+    status_route = respx.put(
+        "https://demo-store.myshopify.com/admin/api/2024-10/products/9001.json"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "product": {
+                    "id": 9001,
+                    "title": "Purple Kurta",
+                    "handle": "purple-kurta",
+                    "status": "draft",
+                }
+            },
+        )
+    )
+    reply_route = respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.r"}]})
+    )
+
+    app = create_app(settings=_make_llm_settings())
+    client = TestClient(app)
+
+    _post_signed(
+        client,
+        _msg_payload(
+            {
+                "from": "15551234567",
+                "id": "w-ambig",
+                "type": "text",
+                "text": {"body": "Hide Kurta"},
+            }
+        ),
+    )
+    _post_signed(
+        client,
+        _msg_payload(
+            {
+                "from": "15551234567",
+                "id": "w-id",
+                "type": "text",
+                "text": {"body": "Hide product 9001"},
+            }
+        ),
+    )
+
+    assert status_route.call_count == 1
+    replies = [json.loads(c.request.content)["text"]["body"] for c in reply_route.calls]
+    assert "Found multiple products matching 'Kurta'" in replies[0]
+    assert "Status: draft" in replies[1]
+
+
+def test_openai_parser_rejects_remote_http_base_url() -> None:
+    with pytest.raises(ValueError, match="https://"):
+        OpenAICommandParser(api_key="sk-test", base_url="http://proxy.example.com/v1")
+
+    with pytest.raises(ValueError, match="https://"):
+        Settings(
+            whatsapp_verify_token="verify-secret",
+            whatsapp_access_token="wa-token",
+            whatsapp_phone_number_id="100200300",
+            whatsapp_app_secret="test-app-secret",
+            whatsapp_allowed_senders="15551234567",
+            shopify_store_domain="demo-store.myshopify.com",
+            shopify_access_token="shpat_test",
+            openai_api_key="sk-test",
+            openai_base_url="http://proxy.example.com/v1",
+        )
+
+    local_parser = OpenAICommandParser(api_key="sk-test", base_url="http://localhost:11434/v1")
+    assert local_parser.base_url == "http://localhost:11434/v1"
+
+
+@respx.mock
+def test_variant_specific_price_update_preserves_other_variants() -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=_openai_json_response(
+            {
+                "action": "update",
+                "product_query": "Purple Cotton Kurta",
+                "variant_query": "M",
+                "price": "2799.00",
+            }
+        )
+    )
+    respx.post("https://demo-store.myshopify.com/admin/api/2024-10/graphql.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "products": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "legacyResourceId": "9001",
+                                    "title": "Purple Cotton Kurta",
+                                    "handle": "purple-cotton-kurta",
+                                    "status": "ACTIVE",
+                                    "variants": {
+                                        "edges": [
+                                            {
+                                                "node": {
+                                                    "legacyResourceId": "11",
+                                                    "title": "S",
+                                                    "price": "2499.00",
+                                                    "sku": "KRT-S",
+                                                    "inventoryQuantity": 5,
+                                                    "inventoryItem": {"legacyResourceId": "101"},
+                                                }
+                                            },
+                                            {
+                                                "node": {
+                                                    "legacyResourceId": "12",
+                                                    "title": "M",
+                                                    "price": "2499.00",
+                                                    "sku": "KRT-M",
+                                                    "inventoryQuantity": 10,
+                                                    "inventoryItem": {"legacyResourceId": "102"},
+                                                }
+                                            },
+                                        ]
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                }
+            },
+        )
+    )
+    variant_route = respx.put(
+        "https://demo-store.myshopify.com/admin/api/2024-10/variants/12.json"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={"variant": {"id": 12, "title": "M", "price": "2799.00"}},
+        )
+    )
+    respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.r"}]})
+    )
+
+    app = create_app(settings=_make_llm_settings())
+    client = TestClient(app)
+    resp = _post_signed(
+        client,
+        _msg_payload(
+            {
+                "from": "15551234567",
+                "id": "w-vprice",
+                "type": "text",
+                "text": {"body": "Update Purple Cotton Kurta M price to 2799"},
+            }
+        ),
+    )
+
+    assert resp.status_code == 200
+    assert variant_route.call_count == 1
+    sent_variant = json.loads(variant_route.calls.last.request.content)["variant"]
+    assert sent_variant == {"id": 12, "price": "2799.00"}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_resolve_inventory_location_targets_stocked_warehouse_and_rejects_multi() -> None:
+    from shopify_bot.shopify import ShopifyClient, ShopifyError
+
+    client = ShopifyClient(store_domain="demo-store.myshopify.com", access_token="shpat_test")
+    respx.get(
+        "https://demo-store.myshopify.com/admin/api/2024-10/inventory_levels.json?inventory_item_ids=501"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={"inventory_levels": [{"inventory_item_id": 501, "location_id": 99}]},
+        )
+    )
+    assert await client.resolve_inventory_location_id(501) == 99
+
+    respx.get(
+        "https://demo-store.myshopify.com/admin/api/2024-10/inventory_levels.json?inventory_item_ids=502"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "inventory_levels": [
+                    {"inventory_item_id": 502, "location_id": 77},
+                    {"inventory_item_id": 502, "location_id": 99},
+                ]
+            },
+        )
+    )
+    with pytest.raises(ShopifyError, match="2 locations"):
+        await client.resolve_inventory_location_id(502)
+
+
+@respx.mock
+def test_text_only_update_does_not_steal_buffered_photos() -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=_openai_json_response(
+            {
+                "action": "update",
+                "product_id": 9001,
+                "price": "1999.00",
+            }
+        )
+    )
+    respx.get("https://demo-store.myshopify.com/admin/api/2024-10/products/9001.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "product": {
+                    "id": 9001,
+                    "title": "Blue Linen Shirt",
+                    "handle": "blue-linen-shirt",
+                    "variants": [{"id": 21, "title": "Default", "price": "2499.00"}],
+                }
+            },
+        )
+    )
+    update_route = respx.put(
+        "https://demo-store.myshopify.com/admin/api/2024-10/products/9001.json"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "product": {
+                    "id": 9001,
+                    "title": "Blue Linen Shirt",
+                    "handle": "blue-linen-shirt",
+                    "variants": [{"id": 21, "title": "Default", "price": "1999.00"}],
+                }
+            },
+        )
+    )
+    respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.r"}]})
+    )
+
+    app = create_app(settings=_make_llm_settings())
+    client = TestClient(app)
+
+    # Queue a captionless photo for an upcoming new product
+    _post_signed(
+        client,
+        _msg_payload(
+            {"from": "15551234567", "id": "w-buf-1", "type": "image", "image": {"id": "m-buf"}}
+        ),
+    )
+    # Send an unrelated text-only price edit
+    _post_signed(
+        client,
+        _msg_payload(
+            {
+                "from": "15551234567",
+                "id": "w-edit-1",
+                "type": "text",
+                "text": {"body": "Update product 9001 price to 1999"},
+            }
+        ),
+    )
+
+    assert update_route.call_count == 1
+    sent_product = json.loads(update_route.calls.last.request.content)["product"]
+    assert "images" not in sent_product
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_assign_shipping_profile_rejects_ambiguous_partial_match() -> None:
+    from shopify_bot.shopify import ShopifyClient
+
+    gql_route = respx.post("https://demo-store.myshopify.com/admin/api/2024-10/graphql.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "deliveryProfiles": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "id": "gid://shopify/DeliveryProfile/1",
+                                    "name": "India Standard",
+                                }
+                            },
+                            {
+                                "node": {
+                                    "id": "gid://shopify/DeliveryProfile/2",
+                                    "name": "India Express",
+                                }
+                            },
+                        ]
+                    }
+                }
+            },
+        )
+    )
+    client = ShopifyClient(store_domain="demo-store.myshopify.com", access_token="shpat_test")
+    matched, candidates = await client.assign_shipping_profile([11, 12], "India")
+
+    assert matched is None
+    assert candidates == ["India Standard", "India Express"]
+    # Must NOT have issued a deliveryProfileUpdate mutation
+    assert gql_route.call_count == 1
+
+
+def test_match_variant_rejects_exact_title_and_sku_collision() -> None:
+    from shopify_bot.app import _match_variant
+
+    variants = [
+        {"id": 11, "title": "M", "sku": "SKU-1"},
+        {"id": 12, "title": "L", "sku": "M"},
+    ]
+    matched, err = _match_variant(variants, "M")
+    assert matched is None
+    assert err is not None
+    assert "Could not uniquely match" in err
+
+
+def test_vercel_ai_gateway_defaults() -> None:
+    cfg = Settings(
+        whatsapp_verify_token="verify-secret",
+        whatsapp_access_token="wa-token",
+        whatsapp_phone_number_id="100200300",
+        whatsapp_app_secret="test-app-secret",
+        whatsapp_allowed_senders="15551234567",
+        shopify_store_domain="demo-store.myshopify.com",
+        shopify_access_token="shpat_test",
+        ai_gateway_api_key="vck_test_gateway_key",
+        openai_api_key="",
+    )
+    assert cfg.openai_api_key == "vck_test_gateway_key"
+    assert cfg.openai_base_url == "https://ai-gateway.vercel.sh/v1"
+    assert cfg.openai_model == "openai/gpt-4o-mini"

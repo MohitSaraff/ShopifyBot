@@ -2,6 +2,7 @@
 
 import json
 from functools import lru_cache
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -78,6 +79,13 @@ class Settings(BaseSettings):
     max_concurrent_uploads: int = 3
     dedup_ttl_seconds: int = 3600
     dedup_max_entries: int = 10000
+    media_batch_window_seconds: int = 120
+
+    # Optional LLM natural-language command parsing (Vercel AI Gateway or OpenAI)
+    ai_gateway_api_key: str = ""
+    openai_api_key: str = ""
+    openai_model: str = ""
+    openai_base_url: str = ""
 
     host: str = "0.0.0.0"
     port: int = 8000
@@ -97,7 +105,12 @@ class Settings(BaseSettings):
     def normalize_store_domain(cls, value: str) -> str:
         return normalize_domain(value)
 
-    @field_validator("max_concurrent_uploads", "dedup_ttl_seconds", "dedup_max_entries")
+    @field_validator(
+        "max_concurrent_uploads",
+        "dedup_ttl_seconds",
+        "dedup_max_entries",
+        "media_batch_window_seconds",
+    )
     @classmethod
     def require_positive_int(cls, value: int) -> int:
         if value < 1:
@@ -110,6 +123,26 @@ class Settings(BaseSettings):
         self.shopify_client_id = self.shopify_client_id.strip()
         self.shopify_client_secret = self.shopify_client_secret.strip()
         self.merchants_json = self.merchants_json.strip()
+        self.ai_gateway_api_key = self.ai_gateway_api_key.strip()
+        self.openai_api_key = self.openai_api_key.strip()
+        using_gateway = bool(self.ai_gateway_api_key and not self.openai_api_key)
+        if using_gateway:
+            self.openai_api_key = self.ai_gateway_api_key
+        default_model = "openai/gpt-4o-mini" if using_gateway else "gpt-4o-mini"
+        default_base_url = (
+            "https://ai-gateway.vercel.sh/v1" if using_gateway else "https://api.openai.com/v1"
+        )
+        self.openai_model = self.openai_model.strip() or default_model
+        self.openai_base_url = (self.openai_base_url.strip() or default_base_url).rstrip("/")
+        if self.openai_api_key:
+            parsed_url = urlparse(self.openai_base_url)
+            host = (parsed_url.hostname or "").lower()
+            is_local = host in ("localhost", "127.0.0.1", "::1")
+            if parsed_url.scheme != "https" and not (parsed_url.scheme == "http" and is_local):
+                raise ValueError(
+                    "OPENAI_BASE_URL must use https:// for remote endpoints "
+                    "(http:// is only allowed for localhost/127.0.0.1)."
+                )
 
         merchant_map: dict[str, MerchantConfig] = {}
 

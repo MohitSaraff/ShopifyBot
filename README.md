@@ -123,8 +123,26 @@ Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
 | `MAX_CONCURRENT_UPLOADS` | No | `3` | Maximum concurrent image download + Shopify upload tasks |
 | `DEDUP_TTL_SECONDS` | No | `3600` | TTL (seconds) for ignoring retried duplicate WhatsApp `message.id` webhooks |
 | `DEDUP_MAX_ENTRIES` | No | `10000` | Maximum cached message IDs in the webhook deduplicator |
+| `MEDIA_BATCH_WINDOW_SECONDS` | No | `120` | Window (seconds) to buffer captionless photos for multi-photo product uploads |
+| `AI_GATEWAY_API_KEY` | Optional (Phase 1) | `""` | Vercel AI Gateway key (auto-defaults to `https://ai-gateway.vercel.sh/v1` and `openai/gpt-4o-mini`) |
+| `OPENAI_API_KEY` | Optional (Phase 1) | `""` | Direct OpenAI API key (or OpenAI-compatible key) for natural-language commands |
+| `OPENAI_MODEL` | No | `openai/gpt-4o-mini` / `gpt-4o-mini` | Model override for structured command extraction |
+| `OPENAI_BASE_URL` | No | Gateway or OpenAI URL | OpenAI-compatible API base URL override (must use `https://` for remote hosts) |
 | `HOST` | No | `0.0.0.0` | Server bind address |
 | `PORT` | No | `8000` | Server bind port |
+
+### Natural-Language Inventory & Catalog Commands (`OPENAI_API_KEY`)
+
+When `OPENAI_API_KEY` is configured, sellers can message naturally in addition to the quick `Name | Price | Description` format:
+
+- **Multi-photo rich create:** Send 1+ captionless photos, then a photo or message like:
+  `Purple Cotton Kurta, ₹2,999 (MRP 3,999), sizes S/M/L 10 each, Men's Ethnic, 400g, India Only shipping`
+- **Update by name:** `Update Purple Kurta price to 2499`
+- **Stock management:** `Set Purple Kurta M stock to 15`, `Add 10 stock to Blue Linen Shirt`, `Sold 2 Purple Kurta L offline`, `Stock of Purple Kurta?`
+- **Status control:** `Draft Purple Kurta`, `Archive Blue Shirt`, `Publish Purple Kurta`
+
+**Recommended Shopify app scopes for full inventory & shipping support:**
+`write_products, read_products, write_inventory, read_locations, read_shipping, write_shipping`
 
 ### Multi-Merchant Setup (`MERCHANTS_JSON`)
 
