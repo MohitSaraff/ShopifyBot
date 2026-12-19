@@ -21,7 +21,9 @@ from sqlalchemy import (
     create_engine,
     delete,
     insert,
+    inspect,
     select,
+    text,
     update,
 )
 from sqlalchemy.engine import Engine
@@ -38,6 +40,8 @@ shops_table = Table(
     metadata,
     Column("shop_domain", String(255), primary_key=True),
     Column("access_token", Text, nullable=False),
+    Column("refresh_token", Text, nullable=True),
+    Column("access_token_expires_at", Float, nullable=True),
     Column("scopes", Text, nullable=False, default=""),
     Column("api_version", String(32), nullable=False, default="2024-10"),
     Column("created_at", Float, nullable=False),
@@ -184,6 +188,18 @@ class MerchantStore:
         self._fernet = _build_fernet(encryption_key)
         self._default_api_version = default_api_version
         metadata.create_all(self.engine)
+        self._ensure_shop_token_columns()
+
+    def _ensure_shop_token_columns(self) -> None:
+        """Add refresh_token and access_token_expires_at to pre-existing shops tables."""
+        existing_cols = {col["name"] for col in inspect(self.engine).get_columns("shops")}
+        with self.engine.begin() as conn:
+            if "refresh_token" not in existing_cols:
+                conn.execute(text("ALTER TABLE shops ADD COLUMN refresh_token TEXT"))
+            if "access_token_expires_at" not in existing_cols:
+                conn.execute(
+                    text("ALTER TABLE shops ADD COLUMN access_token_expires_at DOUBLE PRECISION")
+                )
 
     def _encrypt_token(self, token: str) -> str:
         if self._fernet is None:
@@ -241,6 +257,8 @@ class MerchantStore:
         shop_domain: str,
         access_token: str,
         *,
+        refresh_token: str | None = None,
+        access_token_expires_at: float | None = None,
         scopes: str = "",
         api_version: str | None = None,
     ) -> None:
@@ -248,6 +266,11 @@ class MerchantStore:
         shop = normalize_domain(shop_domain)
         now = time.time()
         stored_token = self._encrypt_token(access_token.strip())
+        stored_refresh = (
+            self._encrypt_token(refresh_token.strip())
+            if refresh_token and refresh_token.strip()
+            else None
+        )
         ver = api_version or self._default_api_version
         with self.engine.begin() as conn:
             existing = conn.execute(
@@ -258,6 +281,8 @@ class MerchantStore:
                     insert(shops_table).values(
                         shop_domain=shop,
                         access_token=stored_token,
+                        refresh_token=stored_refresh,
+                        access_token_expires_at=access_token_expires_at,
                         scopes=scopes.strip(),
                         api_version=ver,
                         created_at=now,
@@ -270,11 +295,50 @@ class MerchantStore:
                     .where(shops_table.c.shop_domain == shop)
                     .values(
                         access_token=stored_token,
+                        refresh_token=stored_refresh,
+                        access_token_expires_at=access_token_expires_at,
                         scopes=scopes.strip(),
                         api_version=ver,
                         updated_at=now,
                     )
                 )
+
+    def update_shop_tokens(
+        self,
+        shop_domain: str,
+        *,
+        access_token: str,
+        refresh_token: str | None = None,
+        access_token_expires_at: float | None = None,
+        expected_access_token: str | None = None,
+    ) -> bool:
+        """Persist rotated expiring offline access and refresh tokens for a store.
+
+        When ``expected_access_token`` is provided, skips the update and returns ``False``
+        if the stored token has already changed (e.g. after an OAuth reconnect).
+        """
+        shop = normalize_domain(shop_domain)
+        now = time.time()
+        values: dict[str, Any] = {
+            "access_token": self._encrypt_token(access_token.strip()),
+            "access_token_expires_at": access_token_expires_at,
+            "updated_at": now,
+        }
+        if refresh_token and refresh_token.strip():
+            values["refresh_token"] = self._encrypt_token(refresh_token.strip())
+        with self.engine.begin() as conn:
+            if expected_access_token is not None:
+                row = conn.execute(
+                    select(shops_table.c.access_token).where(shops_table.c.shop_domain == shop)
+                ).first()
+                if row is None or self._decrypt_token(str(row.access_token)) != (
+                    expected_access_token
+                ):
+                    return False
+            res = conn.execute(
+                update(shops_table).where(shops_table.c.shop_domain == shop).values(**values)
+            )
+            return res.rowcount > 0
 
     def create_pairing_code(
         self,
@@ -387,6 +451,8 @@ class MerchantStore:
                 select(
                     shops_table.c.shop_domain,
                     shops_table.c.access_token,
+                    shops_table.c.refresh_token,
+                    shops_table.c.access_token_expires_at,
                     shops_table.c.api_version,
                 ).where(shops_table.c.shop_domain == shop_domain)
             ).first()
@@ -394,9 +460,18 @@ class MerchantStore:
                 return None
 
             token = self._decrypt_token(str(shop_row.access_token))
+            refresh = (
+                self._decrypt_token(str(shop_row.refresh_token)) if shop_row.refresh_token else ""
+            )
             merchant = MerchantConfig(
                 store_domain=str(shop_row.shop_domain),
                 access_token=token,
+                refresh_token=refresh,
+                access_token_expires_at=(
+                    float(shop_row.access_token_expires_at)
+                    if shop_row.access_token_expires_at is not None
+                    else None
+                ),
                 api_version=str(shop_row.api_version),
             )
             return LinkedMerchant(
@@ -439,6 +514,8 @@ class MerchantStore:
                     phone_links_table.c.role,
                     shops_table.c.shop_domain,
                     shops_table.c.access_token,
+                    shops_table.c.refresh_token,
+                    shops_table.c.access_token_expires_at,
                     shops_table.c.api_version,
                 )
                 .select_from(
@@ -452,9 +529,16 @@ class MerchantStore:
             if row is None:
                 return None
             token = self._decrypt_token(str(row.access_token))
+            refresh = self._decrypt_token(str(row.refresh_token)) if row.refresh_token else ""
             merchant = MerchantConfig(
                 store_domain=str(row.shop_domain),
                 access_token=token,
+                refresh_token=refresh,
+                access_token_expires_at=(
+                    float(row.access_token_expires_at)
+                    if row.access_token_expires_at is not None
+                    else None
+                ),
                 api_version=str(row.api_version),
             )
             return LinkedMerchant(
