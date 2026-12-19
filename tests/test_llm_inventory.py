@@ -554,6 +554,19 @@ def test_openai_parser_rejects_remote_http_base_url() -> None:
     with pytest.raises(ValueError, match="https://"):
         OpenAICommandParser(api_key="sk-test", base_url="http://proxy.example.com/v1")
 
+    with pytest.raises(ValueError, match="https://"):
+        Settings(
+            whatsapp_verify_token="verify-secret",
+            whatsapp_access_token="wa-token",
+            whatsapp_phone_number_id="100200300",
+            whatsapp_app_secret="test-app-secret",
+            whatsapp_allowed_senders="15551234567",
+            shopify_store_domain="demo-store.myshopify.com",
+            shopify_access_token="shpat_test",
+            openai_api_key="sk-test",
+            openai_base_url="http://proxy.example.com/v1",
+        )
+
     local_parser = OpenAICommandParser(api_key="sk-test", base_url="http://localhost:11434/v1")
     assert local_parser.base_url == "http://localhost:11434/v1"
 

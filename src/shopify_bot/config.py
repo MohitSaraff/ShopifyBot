@@ -2,6 +2,7 @@
 
 import json
 from functools import lru_cache
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, PrivateAttr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -126,6 +127,15 @@ class Settings(BaseSettings):
         self.openai_base_url = (self.openai_base_url.strip() or "https://api.openai.com/v1").rstrip(
             "/"
         )
+        if self.openai_api_key:
+            parsed_url = urlparse(self.openai_base_url)
+            host = (parsed_url.hostname or "").lower()
+            is_local = host in ("localhost", "127.0.0.1", "::1")
+            if parsed_url.scheme != "https" and not (parsed_url.scheme == "http" and is_local):
+                raise ValueError(
+                    "OPENAI_BASE_URL must use https:// for remote endpoints "
+                    "(http:// is only allowed for localhost/127.0.0.1)."
+                )
 
         merchant_map: dict[str, MerchantConfig] = {}
 
