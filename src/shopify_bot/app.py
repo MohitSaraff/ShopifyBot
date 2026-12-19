@@ -889,10 +889,9 @@ def create_app(
         nonlocal cached_store
         if cached_store is not None:
             return cached_store
-        if cfg.database_url or cfg.oauth_enabled:
-            db_url = cfg.database_url or "sqlite:///./shopify_bot.db"
+        if cfg.database_url:
             cached_store = MerchantStore(
-                db_url,
+                cfg.database_url,
                 encryption_key=cfg.token_encryption_key,
                 default_api_version=cfg.shopify_api_version,
             )

@@ -150,6 +150,11 @@ class Settings(BaseSettings):
             raise ValueError(
                 "SHOPIFY_OAUTH_CLIENT_ID and SHOPIFY_OAUTH_CLIENT_SECRET must both be set together"
             )
+        if self.shopify_oauth_client_id and not self.database_url:
+            raise ValueError(
+                "DATABASE_URL must be explicitly configured when Shopify OAuth is enabled "
+                "(use PostgreSQL in production so OAuth installs survive deploys)"
+            )
         if self.app_base_url:
             parsed_app_url = urlparse(self.app_base_url)
             app_host = (parsed_app_url.hostname or "").lower()

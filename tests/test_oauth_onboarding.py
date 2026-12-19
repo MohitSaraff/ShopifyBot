@@ -121,6 +121,9 @@ def test_store_encrypts_tokens_and_enforces_single_use_states_and_codes() -> Non
 
 
 def test_validate_myshopify_domain_and_hmac() -> None:
+    with pytest.raises(ValueError, match="DATABASE_URL"):
+        _make_oauth_settings(database_url="")
+
     assert validate_myshopify_domain("cool-shop") == "cool-shop.myshopify.com"
     assert (
         validate_myshopify_domain("https://Cool-Shop.myshopify.com/") == "cool-shop.myshopify.com"
