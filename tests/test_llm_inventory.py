@@ -927,3 +927,75 @@ async def test_resolve_product_fuzzy_fallback_rejects_unrelated_and_disambiguate
     )
     assert product is None
     assert err == "No product found matching 'Green Leather Jacket'."
+
+
+@pytest.mark.asyncio
+async def test_resolve_product_fuzzy_safety_edges() -> None:
+    from shopify_bot.app import _FUZZY_OR_LIMIT, _resolve_product
+    from shopify_bot.llm_parser import SellerCommand
+    from shopify_bot.shopify import ShopifyProduct
+
+    def _prod(pid: int, title: str) -> ShopifyProduct:
+        return ShopifyProduct(
+            id=pid,
+            title=title,
+            handle=f"p-{pid}",
+            admin_url=f"https://demo.myshopify.com/admin/products/{pid}",
+            storefront_url=f"https://demo.myshopify.com/products/p-{pid}",
+            raw={},
+        )
+
+    # 1. Numeric model numbers must never fuzzy-match a different model.
+    class ModelShopify:
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            if query == "iPhone Case 16":
+                return []
+            return [_prod(15, "iPhone Case 15")]
+
+    product, err = await _resolve_product(
+        ModelShopify(),  # type: ignore[arg-type]
+        SellerCommand(action="adjust_inventory", product_query="iPhone Case 16"),
+    )
+    assert product is None
+    assert err == "No product found matching 'iPhone Case 16'."
+
+    # 2. Weak OR matches must still fall back to catalog lookup.
+    class WeakOrShopify:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            self.queries.append(query)
+            if query == "Royal Purple Cotta":
+                return []
+            if query.startswith("title:"):
+                return [_prod(99, "Blue Cotton Shirt")]
+            return [_prod(10, "Royal Purple Cotton Kurta")]
+
+    weak_shopify = WeakOrShopify()
+    product, err = await _resolve_product(
+        weak_shopify,  # type: ignore[arg-type]
+        SellerCommand(action="get_inventory", product_query="Royal Purple Cotta"),
+    )
+    assert err is None
+    assert product is not None
+    assert product.id == 10
+    assert weak_shopify.queries[-1] == ""
+
+    # 3. Truncated OR page with only a moderate match must ask to confirm instead of auto-mutating.
+    filler = [_prod(i, f"Cotton Item {i}") for i in range(1, _FUZZY_OR_LIMIT)]
+    moderate = _prod(501, "Royal Purple Silk Jacket")
+
+    class TruncatedModerateShopify:
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            if query == "Royal Purple Cotta":
+                return []
+            return [moderate, *filler]
+
+    product, err = await _resolve_product(
+        TruncatedModerateShopify(),  # type: ignore[arg-type]
+        SellerCommand(action="update", product_query="Royal Purple Cotta"),
+    )
+    assert product is None
+    assert err is not None
+    assert "Did you mean 'Royal Purple Silk Jacket'" in err

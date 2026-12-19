@@ -232,9 +232,12 @@ def _match_variant(
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
+_HAS_DIGIT_RE = re.compile(r"\d")
 _SEARCH_STOPWORDS = frozenset({"and", "or", "not", "the", "of", "for", "a", "an", "in", "to"})
 _FUZZY_MIN_SCORE = 0.65
 _FUZZY_MARGIN = 0.12
+_FUZZY_OR_LIMIT = 50
+_FUZZY_TRUNCATED_AUTO_SCORE = 0.85
 
 
 def _fuzzy_title_score(query: str, title: str) -> float:
@@ -245,9 +248,13 @@ def _fuzzy_title_score(query: str, title: str) -> float:
         return 0.0
     if q_norm == t_norm:
         return 1.0
-    seq_ratio = SequenceMatcher(None, q_norm, t_norm).ratio()
     q_tokens = [t for t in q_norm.split() if t not in _SEARCH_STOPWORDS] or q_norm.split()
     t_tokens = t_norm.split()
+    t_token_set = set(t_tokens)
+    # Never fuzzy-match across differing model numbers / numeric IDs (e.g. Model 16 vs Model 15).
+    if any(_HAS_DIGIT_RE.search(qt) and qt not in t_token_set for qt in q_tokens):
+        return 0.0
+    seq_ratio = SequenceMatcher(None, q_norm, t_norm).ratio()
     token_scores = [
         max(SequenceMatcher(None, qt, tt).ratio() for tt in t_tokens) for qt in q_tokens
     ]
@@ -277,23 +284,40 @@ async def _resolve_product(
             if len(t) >= 2 and t not in _SEARCH_STOPWORDS
         ]
         candidates: list[ShopifyProduct] = []
+        or_truncated = False
         if len(tokens) >= 2:
             or_query = " OR ".join(f"title:{t}" for t in tokens[:6])
-            candidates = await shopify.search_products(or_query, limit=15)
-        if not candidates:
-            candidates = await shopify.search_products("", limit=50)
+            candidates = await shopify.search_products(or_query, limit=_FUZZY_OR_LIMIT)
+            or_truncated = len(candidates) >= _FUZZY_OR_LIMIT
 
-        scored = sorted(
-            ((_fuzzy_title_score(query, p.title), p) for p in candidates),
-            key=lambda item: item[0],
-            reverse=True,
-        )
-        strong = [(score, p) for score, p in scored if score >= _FUZZY_MIN_SCORE]
+        def _strong_matches(items: list[ShopifyProduct]) -> list[tuple[float, ShopifyProduct]]:
+            ranked = sorted(
+                ((_fuzzy_title_score(query, p.title), p) for p in items),
+                key=lambda item: item[0],
+                reverse=True,
+            )
+            return [(score, p) for score, p in ranked if score >= _FUZZY_MIN_SCORE]
+
+        strong = _strong_matches(candidates)
+        if not strong:
+            catalog = await shopify.search_products("", limit=_FUZZY_OR_LIMIT)
+            or_truncated = len(catalog) >= _FUZZY_OR_LIMIT
+            strong = _strong_matches(catalog)
+
         if not strong:
             return None, f"No product found matching '{query}'."
-        if len(strong) == 1 or (strong[0][0] - strong[1][0]) >= _FUZZY_MARGIN:
+
+        clear_winner = len(strong) == 1 or (strong[0][0] - strong[1][0]) >= _FUZZY_MARGIN
+        if clear_winner and (not or_truncated or strong[0][0] >= _FUZZY_TRUNCATED_AUTO_SCORE):
             return strong[0][1], None
         matches = [p for _, p in strong[:5]]
+        if len(matches) == 1:
+            # Truncated search with a moderate-only match: ask for confirmation instead of guessing.
+            return (
+                None,
+                f"Did you mean '{matches[0].title}' (ID: {matches[0].id})? "
+                "Reply with the exact product name or ID to confirm.",
+            )
     if len(matches) == 1:
         return matches[0], None
 
