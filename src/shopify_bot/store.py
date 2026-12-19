@@ -396,3 +396,12 @@ class MerchantStore:
                 delete(phone_links_table).where(phone_links_table.c.phone == normalized_phone)
             )
             return res.rowcount > 0
+
+    def clear_shop_links(self, shop_domain: str) -> None:
+        """Revoke all existing phone links and pending pairing codes for a store on reinstall."""
+        shop = normalize_domain(shop_domain)
+        with self.engine.begin() as conn:
+            conn.execute(delete(phone_links_table).where(phone_links_table.c.shop_domain == shop))
+            conn.execute(
+                delete(pairing_codes_table).where(pairing_codes_table.c.shop_domain == shop)
+            )

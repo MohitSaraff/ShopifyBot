@@ -309,3 +309,23 @@ def test_full_oauth_onboarding_whatsapp_pairing_and_multi_staff() -> None:
     )
     deny_reply = json.loads(reply_route.calls.last.request.content)["text"]["body"]
     assert "Only the store owner" in deny_reply
+
+    # 9. Reinstalling OAuth for the same shop revokes all previous owner/staff links
+    reinstall_start = client.get(
+        "/auth/shopify/start",
+        params={"shop": "new-client-store.myshopify.com"},
+        follow_redirects=False,
+    )
+    reinstall_state = parse_qs(urlparse(reinstall_start.headers["location"]).query)["state"][0]
+    reinstall_params = {
+        "shop": "new-client-store.myshopify.com",
+        "code": "auth-code-2",
+        "state": reinstall_state,
+        "timestamp": "1797671900",
+    }
+    reinstall_params["hmac"] = _sign_shopify_oauth(reinstall_params)
+    reinstall_cb = client.get("/auth/shopify/callback", params=reinstall_params)
+    assert reinstall_cb.status_code == 200
+    assert store.list_shop_phones("new-client-store.myshopify.com") == []
+    assert store.get_merchant_by_phone("919876500001") is None
+    assert store.get_merchant_by_phone("919876500002") is None

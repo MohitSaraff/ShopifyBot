@@ -397,6 +397,7 @@ def create_oauth_router(
             scopes=granted_scopes,
             api_version=cfg.shopify_api_version,
         )
+        store.clear_shop_links(shop_domain)
         pairing_code = store.create_pairing_code(shop_domain, role="owner")
         logger.info("Connected Shopify store %s via OAuth", shop_domain)
 
