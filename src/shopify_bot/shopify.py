@@ -362,6 +362,32 @@ class ShopifyClient:
         self._primary_location_id = int(chosen["id"])
         return self._primary_location_id
 
+    async def resolve_inventory_location_id(self, inventory_item_id: int) -> int:
+        """Resolve the Shopify location where an inventory item is stocked.
+
+        Raises ShopifyError if the item is stocked at multiple locations to avoid
+        silently mutating the wrong warehouse.
+        """
+        resp = await self._request(
+            "GET", f"/inventory_levels.json?inventory_item_ids={inventory_item_id}"
+        )
+        if resp.is_error:
+            raise ShopifyError(
+                f"Shopify get_inventory_levels failed ({resp.status_code}): {resp.text}"
+            )
+        levels = resp.json().get("inventory_levels") or []
+        location_ids = list(
+            dict.fromkeys(int(lvl["location_id"]) for lvl in levels if lvl.get("location_id"))
+        )
+        if len(location_ids) == 1:
+            return location_ids[0]
+        if len(location_ids) > 1:
+            raise ShopifyError(
+                f"Item is stocked at {len(location_ids)} locations; "
+                "multi-location stock edits are not supported via WhatsApp yet."
+            )
+        return await self.get_primary_location_id()
+
     async def set_inventory_level(
         self,
         inventory_item_id: int,
@@ -370,7 +396,11 @@ class ShopifyClient:
         location_id: int | None = None,
     ) -> int:
         """Set exact available stock via POST /admin/api/{version}/inventory_levels/set.json."""
-        loc_id = location_id if location_id is not None else await self.get_primary_location_id()
+        loc_id = (
+            location_id
+            if location_id is not None
+            else await self.resolve_inventory_location_id(inventory_item_id)
+        )
         resp = await self._request(
             "POST",
             "/inventory_levels/set.json",
@@ -396,7 +426,11 @@ class ShopifyClient:
         location_id: int | None = None,
     ) -> int:
         """Adjust available stock via POST /admin/api/{version}/inventory_levels/adjust.json."""
-        loc_id = location_id if location_id is not None else await self.get_primary_location_id()
+        loc_id = (
+            location_id
+            if location_id is not None
+            else await self.resolve_inventory_location_id(inventory_item_id)
+        )
         resp = await self._request(
             "POST",
             "/inventory_levels/adjust.json",

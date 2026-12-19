@@ -219,9 +219,15 @@ def test_multi_photo_batch_and_rich_create_with_stock_collections_shipping() -> 
             },
         )
     )
-    respx.get("https://demo-store.myshopify.com/admin/api/2024-10/locations.json").mock(
-        return_value=httpx.Response(200, json={"locations": [{"id": 77, "active": True}]})
-    )
+    for item_id in (501, 502):
+        respx.get(
+            f"https://demo-store.myshopify.com/admin/api/2024-10/inventory_levels.json?inventory_item_ids={item_id}"
+        ).mock(
+            return_value=httpx.Response(
+                200,
+                json={"inventory_levels": [{"inventory_item_id": item_id, "location_id": 77}]},
+            )
+        )
     inv_set_route = respx.post(
         "https://demo-store.myshopify.com/admin/api/2024-10/inventory_levels/set.json"
     ).mock(
@@ -395,8 +401,13 @@ def test_inventory_adjust_and_get_inventory_by_product_name() -> None:
     respx.post("https://demo-store.myshopify.com/admin/api/2024-10/graphql.json").mock(
         side_effect=[search_resp, search_resp]
     )
-    respx.get("https://demo-store.myshopify.com/admin/api/2024-10/locations.json").mock(
-        return_value=httpx.Response(200, json={"locations": [{"id": 77, "active": True}]})
+    respx.get(
+        "https://demo-store.myshopify.com/admin/api/2024-10/inventory_levels.json?inventory_item_ids=502"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={"inventory_levels": [{"inventory_item_id": 502, "location_id": 77}]},
+        )
     )
     adjust_route = respx.post(
         "https://demo-store.myshopify.com/admin/api/2024-10/inventory_levels/adjust.json"
@@ -644,3 +655,36 @@ def test_variant_specific_price_update_preserves_other_variants() -> None:
     assert update_route.call_count == 1
     sent_variants = json.loads(update_route.calls.last.request.content)["product"]["variants"]
     assert sent_variants == [{"id": 11}, {"id": 12, "price": "2799.00"}]
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_resolve_inventory_location_targets_stocked_warehouse_and_rejects_multi() -> None:
+    from shopify_bot.shopify import ShopifyClient, ShopifyError
+
+    client = ShopifyClient(store_domain="demo-store.myshopify.com", access_token="shpat_test")
+    respx.get(
+        "https://demo-store.myshopify.com/admin/api/2024-10/inventory_levels.json?inventory_item_ids=501"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={"inventory_levels": [{"inventory_item_id": 501, "location_id": 99}]},
+        )
+    )
+    assert await client.resolve_inventory_location_id(501) == 99
+
+    respx.get(
+        "https://demo-store.myshopify.com/admin/api/2024-10/inventory_levels.json?inventory_item_ids=502"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "inventory_levels": [
+                    {"inventory_item_id": 502, "location_id": 77},
+                    {"inventory_item_id": 502, "location_id": 99},
+                ]
+            },
+        )
+    )
+    with pytest.raises(ShopifyError, match="2 locations"):
+        await client.resolve_inventory_location_id(502)
