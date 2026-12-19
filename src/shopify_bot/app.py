@@ -1110,6 +1110,8 @@ def create_app(
                 model=cfg.openai_model,
                 base_url=cfg.openai_base_url,
                 transcription_model=cfg.openai_transcription_model,
+                transcription_api_key=cfg.openai_transcription_api_key,
+                transcription_base_url=cfg.openai_transcription_base_url,
             )
         return cached_llm_parser
 

@@ -291,6 +291,8 @@ class OpenAICommandParser:
         model: str = "gpt-4o-mini",
         base_url: str = "https://api.openai.com/v1",
         transcription_model: str = "whisper-1",
+        transcription_api_key: str = "",
+        transcription_base_url: str = "",
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         cleaned_url = base_url.strip().rstrip("/")
@@ -306,6 +308,17 @@ class OpenAICommandParser:
         self.model = model.strip() or "gpt-4o-mini"
         self.base_url = cleaned_url
         self.transcription_model = transcription_model.strip() or "whisper-1"
+        self.transcription_api_key = transcription_api_key.strip() or self.api_key
+        cleaned_tr_url = transcription_base_url.strip().rstrip("/") or cleaned_url
+        tr_parsed = urlparse(cleaned_tr_url)
+        tr_host = (tr_parsed.hostname or "").lower()
+        is_local_tr = tr_host in ("localhost", "127.0.0.1", "::1")
+        if tr_parsed.scheme != "https" and not (tr_parsed.scheme == "http" and is_local_tr):
+            raise ValueError(
+                "OPENAI_TRANSCRIPTION_BASE_URL must use https:// for remote endpoints "
+                "(http:// is only allowed for localhost/127.0.0.1)."
+            )
+        self.transcription_base_url = cleaned_tr_url
         self._http_client = http_client
 
     async def transcribe_audio(
@@ -316,8 +329,14 @@ class OpenAICommandParser:
         mime_type: str = "audio/ogg",
     ) -> str:
         """Transcribe a WhatsApp voice note via OpenAI-compatible /audio/transcriptions."""
-        url = f"{self.base_url}/audio/transcriptions"
-        headers = {"Authorization": f"Bearer {self.api_key}"}
+        if (urlparse(self.transcription_base_url).hostname or "").lower() == "ai-gateway.vercel.sh":
+            raise LLMParserError(
+                "Vercel AI Gateway does not host /audio/transcriptions. "
+                "Set OPENAI_TRANSCRIPTION_API_KEY and OPENAI_TRANSCRIPTION_BASE_URL "
+                "(e.g. https://api.openai.com/v1 or Groq Whisper) to enable voice notes."
+            )
+        url = f"{self.transcription_base_url}/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {self.transcription_api_key}"}
         files = {"file": (filename, audio_bytes, mime_type)}
         data = {"model": self.transcription_model}
         try:
