@@ -128,6 +128,13 @@ Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
 | `OPENAI_API_KEY` | Optional (Phase 1) | `""` | Direct OpenAI API key (or OpenAI-compatible key) for natural-language commands |
 | `OPENAI_MODEL` | No | `openai/gpt-4o-mini` / `gpt-4o-mini` | Model override for structured command extraction |
 | `OPENAI_BASE_URL` | No | Gateway or OpenAI URL | OpenAI-compatible API base URL override (must use `https://` for remote hosts) |
+| `DATABASE_URL` | Optional (Self-serve OAuth) | `""` | SQLite (`sqlite:///./shopify_bot.db`) or PostgreSQL (`postgresql://...`) URL for persistent OAuth stores |
+| `APP_BASE_URL` | Optional (Self-serve OAuth) | `""` | Public HTTPS URL of your server (e.g. `https://shopify-bot-dfpm.onrender.com`) for Shopify OAuth callbacks |
+| `SHOPIFY_OAUTH_CLIENT_ID` | Optional (Self-serve OAuth) | `""` | Shopify Partner / Public OAuth app Client ID |
+| `SHOPIFY_OAUTH_CLIENT_SECRET` | Optional (Self-serve OAuth) | `""` | Shopify Partner / Public OAuth app Client Secret |
+| `SHOPIFY_OAUTH_SCOPES` | No | Full catalog/inventory/shipping scopes | Comma-separated scopes requested during OAuth install |
+| `WHATSAPP_BOT_NUMBER` | No | `""` | Bot WhatsApp number (digits only) for 1-tap `wa.me` pairing button after OAuth |
+| `TOKEN_ENCRYPTION_KEY` | Recommended (OAuth) | `""` | Secret passphrase or Fernet key to encrypt stored OAuth access tokens at rest |
 | `HOST` | No | `0.0.0.0` | Server bind address |
 | `PORT` | No | `8000` | Server bind port |
 

@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import json
 import logging
+import re
 import time
 from collections import OrderedDict
 from typing import Any
@@ -22,6 +23,7 @@ from shopify_bot.llm_parser import (
     command_from_structured,
     is_legacy_pipe_format,
 )
+from shopify_bot.oauth import create_oauth_router
 from shopify_bot.parser import USAGE_HELP, ParseError, parse_product_caption
 from shopify_bot.shopify import (
     ShopifyClient,
@@ -30,9 +32,13 @@ from shopify_bot.shopify import (
     build_image_attachment,
     description_to_html,
 )
+from shopify_bot.store import LinkedMerchant, MerchantStore
 from shopify_bot.whatsapp import WhatsAppClient, verify_webhook_signature
 
 logger = logging.getLogger(__name__)
+
+_LINK_CODE_RE = re.compile(r"^\s*link\s+(\d{6})\s*$", re.IGNORECASE)
+_ADD_STAFF_RE = re.compile(r"^\s*add\s+staff\s*$", re.IGNORECASE)
 
 
 class MessageDeduplicator:
@@ -804,6 +810,50 @@ async def _handle_set_status(
     )
 
 
+async def _handle_whatsapp_pairing(
+    whatsapp: WhatsAppClient,
+    store: MerchantStore,
+    sender: str,
+    code: str,
+    connect_url: str,
+) -> None:
+    linked = store.redeem_pairing_code(code, sender)
+    if linked is None:
+        await _safe_reply(
+            whatsapp,
+            sender,
+            f"Invalid or expired pairing code. Visit {connect_url} to generate a fresh code.",
+        )
+        return
+    await _safe_reply(
+        whatsapp,
+        sender,
+        f"Connected to {linked.shop_domain} ({linked.role})!\n"
+        "You can now send product photos and natural-language inventory commands right here.",
+    )
+
+
+async def _handle_add_staff(
+    whatsapp: WhatsAppClient,
+    store: MerchantStore,
+    linked: LinkedMerchant,
+) -> None:
+    if linked.role != "owner":
+        await _safe_reply(
+            whatsapp,
+            linked.phone,
+            "Only the store owner can generate staff pairing codes.",
+        )
+        return
+    code = store.create_pairing_code(linked.shop_domain, role="staff")
+    await _safe_reply(
+        whatsapp,
+        linked.phone,
+        f"Staff pairing code for {linked.shop_domain}: LINK {code}\n"
+        "Forward this message to your staff member — it expires in 15 minutes and works once.",
+    )
+
+
 def create_app(
     *,
     settings: Settings | None = None,
@@ -811,9 +861,10 @@ def create_app(
     shopify_client: ShopifyClient | None = None,
     shopify_clients: dict[str, ShopifyClient] | None = None,
     llm_parser: OpenAICommandParser | None = None,
+    merchant_store: MerchantStore | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
-    app = FastAPI(title="ShopifyBot WhatsApp Webhook", version="0.3.0")
+    app = FastAPI(title="ShopifyBot WhatsApp Webhook", version="0.4.0")
 
     def _get_settings() -> Settings:
         return settings if settings is not None else get_settings()
@@ -829,9 +880,30 @@ def create_app(
 
     cached_shopify_clients: dict[tuple[str, str, str, str, str], ShopifyClient] = {}
     cached_llm_parser: OpenAICommandParser | None = llm_parser
+    cached_store: MerchantStore | None = merchant_store
     deduplicator: MessageDeduplicator | None = None
     upload_semaphore: asyncio.Semaphore | None = None
     pending_images: PendingImageBuffer | None = None
+
+    def _get_merchant_store(cfg: Settings) -> MerchantStore | None:
+        nonlocal cached_store
+        if cached_store is not None:
+            return cached_store
+        if cfg.database_url or cfg.oauth_enabled:
+            db_url = cfg.database_url or "sqlite:///./shopify_bot.db"
+            cached_store = MerchantStore(
+                db_url,
+                encryption_key=cfg.token_encryption_key,
+                default_api_version=cfg.shopify_api_version,
+            )
+        return cached_store
+
+    app.include_router(
+        create_oauth_router(
+            get_cfg=_get_settings,
+            get_store=_get_merchant_store,
+        )
+    )
 
     def _get_deduplicator(cfg: Settings) -> MessageDeduplicator:
         nonlocal deduplicator
@@ -947,23 +1019,66 @@ def create_app(
 
         messages = _extract_messages(payload)
         dedup = _get_deduplicator(cfg)
+        store = _get_merchant_store(cfg)
         queued_jobs: list[tuple[dict[str, Any], str, MerchantConfig]] = []
+        pairing_jobs: list[tuple[str, str]] = []
+        staff_jobs: list[LinkedMerchant] = []
         duplicates_ignored = 0
 
         for msg in messages:
             sender = normalize_phone(str(msg.get("from", "")))
-            merchant = cfg.get_merchant(sender)
+            msg_id = str(msg.get("id") or "").strip() or None
+            raw_text = (
+                str((msg.get("text") or {}).get("body") or "") if msg.get("type") == "text" else ""
+            )
+
+            # 1. Self-serve WhatsApp pairing ("LINK 123456") works for any sender when DB is enabled
+            link_match = _LINK_CODE_RE.match(raw_text) if store is not None else None
+            if link_match is not None and sender:
+                if not dedup.mark_if_new(msg_id):
+                    logger.info("Ignoring duplicate WhatsApp webhook message_id=%s", msg_id)
+                    duplicates_ignored += 1
+                    continue
+                pairing_jobs.append((sender, link_match.group(1)))
+                continue
+
+            # 2. Resolve merchant from persistent DB first, then MERCHANTS_JSON / single-merchant
+            db_link = store.get_merchant_by_phone(sender) if store is not None else None
+            merchant = db_link.merchant if db_link is not None else cfg.get_merchant(sender)
             if merchant is None:
                 logger.warning("Ignoring WhatsApp message from unauthorized sender %s", sender)
                 continue
 
-            msg_id = str(msg.get("id") or "").strip() or None
             if not dedup.mark_if_new(msg_id):
                 logger.info("Ignoring duplicate WhatsApp webhook message_id=%s", msg_id)
                 duplicates_ignored += 1
                 continue
 
+            # 3. Linked store owners can generate a one-time staff pairing code via "ADD STAFF"
+            if db_link is not None and store is not None and _ADD_STAFF_RE.match(raw_text):
+                staff_jobs.append(db_link)
+                continue
+
             queued_jobs.append((msg, sender, merchant))
+
+        total_queued = len(queued_jobs) + len(pairing_jobs) + len(staff_jobs)
+        if total_queued:
+            wa_client = _get_whatsapp_client(cfg)
+            connect_base = cfg.app_base_url or str(request.base_url).rstrip("/")
+            connect_url = f"{connect_base}/connect"
+            for sender, code in pairing_jobs:
+                assert store is not None
+                background_tasks.add_task(
+                    _handle_whatsapp_pairing,
+                    wa_client,
+                    store,
+                    sender,
+                    code,
+                    connect_url,
+                )
+            for linked in staff_jobs:
+                assert store is not None
+                background_tasks.add_task(_handle_add_staff, wa_client, store, linked)
 
         if queued_jobs:
             wa_client = _get_whatsapp_client(cfg)
@@ -982,7 +1097,7 @@ def create_app(
                     img_buf,
                 )
 
-        result: dict[str, Any] = {"status": "ok", "queued": len(queued_jobs)}
+        result: dict[str, Any] = {"status": "ok", "queued": total_queued}
         if duplicates_ignored:
             result["duplicates_ignored"] = duplicates_ignored
         return result
