@@ -671,18 +671,10 @@ async def _process_whatsapp_message_inner(
             command = command.model_copy(update={"status": "draft"})
             staff_draft_forced = True
 
-    # Collect buffered photos only for new product creation; updates only use an image
-    # explicitly attached to the update message itself so text edits never steal queued photos.
-    media_ids: list[str] = []
-    if command.action == "create":
-        if image_buffer is not None:
-            media_ids.extend(image_buffer.pop_all(sender))
-        if current_media_id:
-            media_ids.append(str(current_media_id))
-    elif command.action == "update" and current_media_id:
-        media_ids.append(str(current_media_id))
-
-    if command.action == "create" and not media_ids:
+    # Check photo presence before quota or popping buffered photos so an over-quota create
+    # never discards the seller's queued product images.
+    has_buffered_photo = (image_buffer.peek_count(sender) if image_buffer is not None else 0) > 0
+    if command.action == "create" and not current_media_id and not has_buffered_photo:
         await _safe_reply(
             whatsapp,
             sender,
@@ -716,6 +708,17 @@ async def _process_whatsapp_message_inner(
                 "this month). Upgrade to Pro for unlimited catalog & inventory actions.",
             )
             return
+
+    # Collect buffered photos only for new product creation; updates only use an image
+    # explicitly attached to the update message itself so text edits never steal queued photos.
+    media_ids: list[str] = []
+    if command.action == "create":
+        if image_buffer is not None:
+            media_ids.extend(image_buffer.pop_all(sender))
+        if current_media_id:
+            media_ids.append(str(current_media_id))
+    elif command.action == "update" and current_media_id:
+        media_ids.append(str(current_media_id))
 
     images: list[dict[str, str]] | None = None
     if media_ids:
