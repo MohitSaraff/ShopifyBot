@@ -1443,13 +1443,17 @@ def create_app(
                     domain_for_cb = merchant.store_domain
 
                     def _persist_tokens(
-                        new_access: str, new_refresh: str, new_expires_at: float | None
-                    ) -> None:
-                        store.update_shop_tokens(
+                        new_access: str,
+                        new_refresh: str,
+                        new_expires_at: float | None,
+                        expected_access: str,
+                    ) -> bool:
+                        return store.update_shop_tokens(
                             domain_for_cb,
                             access_token=new_access,
                             refresh_token=new_refresh,
                             access_token_expires_at=new_expires_at,
+                            expected_access_token=expected_access,
                         )
 
                     on_token_refreshed = _persist_tokens

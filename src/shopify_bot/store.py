@@ -310,8 +310,13 @@ class MerchantStore:
         access_token: str,
         refresh_token: str | None = None,
         access_token_expires_at: float | None = None,
-    ) -> None:
-        """Persist rotated expiring offline access and refresh tokens for a store."""
+        expected_access_token: str | None = None,
+    ) -> bool:
+        """Persist rotated expiring offline access and refresh tokens for a store.
+
+        When ``expected_access_token`` is provided, skips the update and returns ``False``
+        if the stored token has already changed (e.g. after an OAuth reconnect).
+        """
         shop = normalize_domain(shop_domain)
         now = time.time()
         values: dict[str, Any] = {
@@ -322,9 +327,18 @@ class MerchantStore:
         if refresh_token and refresh_token.strip():
             values["refresh_token"] = self._encrypt_token(refresh_token.strip())
         with self.engine.begin() as conn:
-            conn.execute(
+            if expected_access_token is not None:
+                row = conn.execute(
+                    select(shops_table.c.access_token).where(shops_table.c.shop_domain == shop)
+                ).first()
+                if row is None or self._decrypt_token(str(row.access_token)) != (
+                    expected_access_token
+                ):
+                    return False
+            res = conn.execute(
                 update(shops_table).where(shops_table.c.shop_domain == shop).values(**values)
             )
+            return res.rowcount > 0
 
     def create_pairing_code(
         self,

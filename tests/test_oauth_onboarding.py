@@ -543,11 +543,12 @@ def test_oauth_callback_requests_expiring_token_and_auto_refreshes(tmp_path) -> 
                 client_id="oauth-client-id",
                 client_secret="oauth-client-secret",
                 http_client=http_client,
-                on_token_refreshed=lambda a, r, exp: store.update_shop_tokens(
+                on_token_refreshed=lambda a, r, exp, prev: store.update_shop_tokens(
                     "expiring-store.myshopify.com",
                     access_token=a,
                     refresh_token=r,
                     access_token_expires_at=exp,
+                    expected_access_token=prev,
                 ),
             )
             return await shopify_client.graphql("{ shop { name } }")

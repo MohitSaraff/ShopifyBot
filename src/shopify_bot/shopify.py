@@ -77,7 +77,7 @@ class ShopifyClient:
         http_client: httpx.AsyncClient | None = None,
         max_retries: int = 3,
         base_retry_delay: float = 0.5,
-        on_token_refreshed: Callable[[str, str, float | None], None] | None = None,
+        on_token_refreshed: Callable[[str, str, float | None, str], bool | None] | None = None,
     ) -> None:
         access_token = access_token.strip()
         refresh_token = refresh_token.strip()
@@ -95,8 +95,8 @@ class ShopifyClient:
         )
         self.access_token = access_token
         self.refresh_token = refresh_token
-        self._initial_access_token = access_token
-        self._initial_refresh_token = refresh_token
+        self._persisted_access_token = access_token
+        self._persisted_refresh_token = refresh_token
         self._access_token_expires_at = access_token_expires_at
         self._on_token_refreshed = on_token_refreshed
         self._tokens_dirty = False
@@ -183,10 +183,10 @@ class ShopifyClient:
         raise ShopifyError(f"Shopify request failed: {last_exc}")
 
     def matches_credentials(self, access_token: str, refresh_token: str) -> bool:
-        """Return True if incoming credentials match either initial or rotated tokens."""
+        """Return True if incoming credentials match either last-persisted or rotated tokens."""
         return (access_token == self.access_token and refresh_token == self.refresh_token) or (
-            access_token == self._initial_access_token
-            and refresh_token == self._initial_refresh_token
+            access_token == self._persisted_access_token
+            and refresh_token == self._persisted_refresh_token
         )
 
     def _try_persist_tokens(self) -> None:
@@ -194,9 +194,15 @@ class ShopifyClient:
             self._tokens_dirty = False
             return
         try:
-            self._on_token_refreshed(
-                self.access_token, self.refresh_token, self._access_token_expires_at
+            saved = self._on_token_refreshed(
+                self.access_token,
+                self.refresh_token,
+                self._access_token_expires_at,
+                self._persisted_access_token,
             )
+            if saved is not False:
+                self._persisted_access_token = self.access_token
+                self._persisted_refresh_token = self.refresh_token
             self._tokens_dirty = False
         except Exception:
             self._tokens_dirty = True
