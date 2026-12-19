@@ -134,7 +134,7 @@ Then in the Meta App Dashboard under **WhatsApp → Configuration → Webhook**:
 | `SHOPIFY_OAUTH_CLIENT_SECRET` | Optional (Self-serve OAuth) | `""` | Shopify Partner / Public OAuth app Client Secret |
 | `SHOPIFY_OAUTH_SCOPES` | No | Full catalog/inventory/shipping scopes | Comma-separated scopes requested during OAuth install |
 | `WHATSAPP_BOT_NUMBER` | No | `""` | Bot WhatsApp number (digits only) for 1-tap `wa.me` pairing button after OAuth |
-| `TOKEN_ENCRYPTION_KEY` | Recommended (OAuth) | `""` | Secret passphrase or Fernet key to encrypt stored OAuth access tokens at rest |
+| `TOKEN_ENCRYPTION_KEY` | Recommended (OAuth) | `""` | Valid Fernet key (`Fernet.generate_key()`) to encrypt stored OAuth access tokens at rest |
 | `HOST` | No | `0.0.0.0` | Server bind address |
 | `PORT` | No | `8000` | Server bind port |
 

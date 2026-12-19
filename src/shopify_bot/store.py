@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import secrets
 import time
 from dataclasses import dataclass
@@ -108,9 +106,12 @@ def _build_fernet(secret_key: str) -> Fernet | None:
         return None
     try:
         return Fernet(cleaned.encode("utf-8"))
-    except ValueError:
-        derived = base64.urlsafe_b64encode(hashlib.sha256(cleaned.encode("utf-8")).digest())
-        return Fernet(derived)
+    except ValueError as exc:
+        raise ValueError(
+            "TOKEN_ENCRYPTION_KEY must be a valid 32-byte url-safe base64 Fernet key "
+            '(generate one with: python -c "from cryptography.fernet import Fernet; '
+            'print(Fernet.generate_key().decode())")'
+        ) from exc
 
 
 class MerchantStore:

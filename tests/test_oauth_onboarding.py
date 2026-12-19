@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import httpx
 import pytest
 import respx
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -18,11 +19,13 @@ from shopify_bot.config import Settings
 from shopify_bot.oauth import validate_myshopify_domain, verify_shopify_oauth_hmac
 from shopify_bot.store import MerchantStore, shops_table
 
+_TEST_FERNET_KEY = Fernet.generate_key().decode()
+
 
 def _make_oauth_settings(
     *,
     database_url: str = "sqlite:///:memory:",
-    token_encryption_key: str = "super-secret-passphrase",
+    token_encryption_key: str = _TEST_FERNET_KEY,
 ) -> Settings:
     return Settings(
         whatsapp_verify_token="verify-secret",
@@ -73,7 +76,10 @@ def _post_wa(client: TestClient, message: dict[str, Any]) -> httpx.Response:
 
 
 def test_store_encrypts_tokens_and_enforces_single_use_states_and_codes() -> None:
-    store = MerchantStore("sqlite:///:memory:", encryption_key="my-secret-passphrase")
+    with pytest.raises(ValueError, match="Fernet key"):
+        MerchantStore("sqlite:///:memory:", encryption_key="weak-passphrase")
+
+    store = MerchantStore("sqlite:///:memory:", encryption_key=_TEST_FERNET_KEY)
 
     # CSRF state is single-use and shop-bound
     state = store.create_oauth_state("demo-a.myshopify.com")
