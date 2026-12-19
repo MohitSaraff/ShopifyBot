@@ -170,7 +170,18 @@ Rules:
    whenever the seller omitted them (e.g. if they only typed a price like "2499" or
    "2999 sizes S/M/L").
    Never ask for clarification on title/description if you can clearly infer them from the photo.
+10. Always output `product_query`, `title`, `variant_query`, `description`, `product_type`,
+    `tags`, `collections`, and `shipping_profile` in standard English / Latin script. If the
+    message or voice transcript is in Hindi, Hinglish, or another non-Latin script (e.g.
+    "रोयल परपल कुर्ता का स्टॉक बताओ"), translate/transliterate product names and terms into
+    clean English / Latin script (e.g. `product_query="Royal Purple Kurta"`).
 """
+
+_TRANSCRIPTION_PROMPT = (
+    "Shopify product and inventory command in English or Hinglish. "
+    "Write product names, colors, fabrics, and sizes in English Latin script "
+    "(e.g. Royal Purple Cotton Kurta, Saree, Shirt, S, M, L, XL)."
+)
 
 _RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "json_schema",
@@ -338,7 +349,7 @@ class OpenAICommandParser:
         url = f"{self.transcription_base_url}/audio/transcriptions"
         headers = {"Authorization": f"Bearer {self.transcription_api_key}"}
         files = {"file": (filename, audio_bytes, mime_type)}
-        data = {"model": self.transcription_model}
+        data = {"model": self.transcription_model, "prompt": _TRANSCRIPTION_PROMPT}
         try:
             if self._http_client is not None:
                 resp = await self._http_client.post(url, data=data, files=files, headers=headers)
