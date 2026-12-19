@@ -567,6 +567,23 @@ async def _handle_update(
     if command.requires_shipping is not None:
         variant_patch["requires_shipping"] = command.requires_shipping
 
+    variants_payload: list[dict[str, Any]] | None = None
+    if variant_patch:
+        if command.variant_query:
+            existing_variants = target.raw.get("variants") or []
+            matched_variant, v_err = _match_variant(existing_variants, command.variant_query)
+            if v_err or matched_variant is None:
+                await _safe_reply(whatsapp, sender, v_err or "Variant not found.")
+                return
+            matched_id = matched_variant.get("id")
+            variants_payload = [
+                {"id": v["id"], **(variant_patch if v.get("id") == matched_id else {})}
+                for v in existing_variants
+                if "id" in v
+            ]
+        else:
+            variants_payload = [variant_patch]
+
     body_html = (
         description_to_html(command.description) if command.description is not None else None
     )
@@ -574,7 +591,7 @@ async def _handle_update(
         target.id,
         title=command.title,
         body_html=body_html,
-        variants=[variant_patch] if variant_patch else None,
+        variants=variants_payload,
         images=images,
         vendor=command.vendor,
         product_type=command.product_type,

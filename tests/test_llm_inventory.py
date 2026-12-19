@@ -545,3 +545,102 @@ def test_openai_parser_rejects_remote_http_base_url() -> None:
 
     local_parser = OpenAICommandParser(api_key="sk-test", base_url="http://localhost:11434/v1")
     assert local_parser.base_url == "http://localhost:11434/v1"
+
+
+@respx.mock
+def test_variant_specific_price_update_preserves_other_variants() -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=_openai_json_response(
+            {
+                "action": "update",
+                "product_query": "Purple Cotton Kurta",
+                "variant_query": "M",
+                "price": "2799.00",
+            }
+        )
+    )
+    respx.post("https://demo-store.myshopify.com/admin/api/2024-10/graphql.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "data": {
+                    "products": {
+                        "edges": [
+                            {
+                                "node": {
+                                    "legacyResourceId": "9001",
+                                    "title": "Purple Cotton Kurta",
+                                    "handle": "purple-cotton-kurta",
+                                    "status": "ACTIVE",
+                                    "variants": {
+                                        "edges": [
+                                            {
+                                                "node": {
+                                                    "legacyResourceId": "11",
+                                                    "title": "S",
+                                                    "price": "2499.00",
+                                                    "sku": "KRT-S",
+                                                    "inventoryQuantity": 5,
+                                                    "inventoryItem": {"legacyResourceId": "101"},
+                                                }
+                                            },
+                                            {
+                                                "node": {
+                                                    "legacyResourceId": "12",
+                                                    "title": "M",
+                                                    "price": "2499.00",
+                                                    "sku": "KRT-M",
+                                                    "inventoryQuantity": 10,
+                                                    "inventoryItem": {"legacyResourceId": "102"},
+                                                }
+                                            },
+                                        ]
+                                    },
+                                }
+                            }
+                        ]
+                    }
+                }
+            },
+        )
+    )
+    update_route = respx.put(
+        "https://demo-store.myshopify.com/admin/api/2024-10/products/9001.json"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "product": {
+                    "id": 9001,
+                    "title": "Purple Cotton Kurta",
+                    "handle": "purple-cotton-kurta",
+                    "variants": [
+                        {"id": 11, "title": "S", "price": "2499.00"},
+                        {"id": 12, "title": "M", "price": "2799.00"},
+                    ],
+                }
+            },
+        )
+    )
+    respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.r"}]})
+    )
+
+    app = create_app(settings=_make_llm_settings())
+    client = TestClient(app)
+    resp = _post_signed(
+        client,
+        _msg_payload(
+            {
+                "from": "15551234567",
+                "id": "w-vprice",
+                "type": "text",
+                "text": {"body": "Update Purple Cotton Kurta M price to 2799"},
+            }
+        ),
+    )
+
+    assert resp.status_code == 200
+    assert update_route.call_count == 1
+    sent_variants = json.loads(update_route.calls.last.request.content)["product"]["variants"]
+    assert sent_variants == [{"id": 11}, {"id": 12, "price": "2799.00"}]
