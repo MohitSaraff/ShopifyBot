@@ -534,15 +534,23 @@ async def _process_whatsapp_message_inner(
             llm_parser=llm_parser,
             image_data_urls=vision_urls,
         )
-        # If seller sent buffered photo(s) earlier and now sent minimal details (e.g. just a price),
-        # inspect the buffered photo(s) with Vision to infer title/description/tags automatically.
+        # If seller sent buffered photo(s) earlier and now sent minimal details (e.g. just a price
+        # or title + price), inspect the buffered photo(s) with Vision to infer missing details.
+        needs_vision_inference = bool(
+            command.clarification
+            or command.action == "help"
+            or (
+                command.action == "create"
+                and (not command.title or not command.description or not command.product_type)
+            )
+        )
         if (
             llm_parser is not None
             and not vision_urls
             and buffered_count > 0
             and image_buffer is not None
             and not is_legacy_pipe_format(raw_text)
-            and (command.clarification or (command.action == "create" and not command.title))
+            and needs_vision_inference
         ):
             buf_ids = image_buffer.peek_ids(sender)[:3]
             buf_urls: list[str] = []
