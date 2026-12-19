@@ -18,7 +18,9 @@ ActionType = Literal[
     "set_inventory",
     "adjust_inventory",
     "get_inventory",
+    "list_products",
     "set_status",
+    "chat",
     "help",
 ]
 ProductStatus = Literal["active", "draft", "archived"]
@@ -93,6 +95,9 @@ class SellerCommand(BaseModel):
     requires_shipping: bool | None = None
     shipping_profile: str | None = None
     clarification: str | None = None
+    reply: str | None = None
+    low_stock_only: bool = False
+    out_of_stock_only: bool = False
 
     @field_validator("price", "compare_at_price", mode="before")
     @classmethod
@@ -137,11 +142,21 @@ Choose the best `action`:
   "mark Red Saree out of stock" -> inventory_quantity=0).
 - "adjust_inventory": Seller wants to add or subtract stock (e.g. "add 10 to Purple Kurta L" ->
   inventory_delta=10, "sold 2 Blue Shirt M offline" -> inventory_delta=-2).
-- "get_inventory": Seller is asking how much stock is left or checking a product
+- "get_inventory": Seller is asking how much stock is left or checking a specific product
   (e.g. "stock of Purple Kurta?", "how many Blue Shirts left?").
+- "list_products": Seller wants to see their catalog or check stock across items (e.g. "show all
+  my products", "list my catalog", "which items are low on stock?" -> low_stock_only=true,
+  "which items are out of stock?" -> out_of_stock_only=true).
 - "set_status": Seller wants to publish, unpublish/hide/draft, or archive a product
   (status="active"|"draft"|"archived").
-- "help": Greeting ("hi", "hello", "help") or message with no clear Shopify intent.
+- "chat": Conversational greetings ("hi", "hello", "hey"), capability questions ("what can you
+  do?", "how do I use this?", "kaise kaam karte ho?"), thanks, or general questions about how to
+  manage their Shopify store with you. Write a warm, concise, WhatsApp-friendly response in
+  `reply` (matching the seller's language: English or Hinglish) covering your real capabilities:
+  creating products from photos/text/voice notes, checking & updating stock, editing prices/MRP/
+  variants/collections/shipping, publishing/drafting/archiving, listing products & low-stock
+  items, new-order & low-stock alerts, staff management (`ADD STAFF`, `LIST STAFF`), and `USAGE`.
+- "help": Fallback only when a message is empty or completely unintelligible.
 
 Rules:
 1. Extract numeric prices as plain strings with 2 decimals (strip currency symbols & commas).
@@ -175,6 +190,13 @@ Rules:
     message or voice transcript is in Hindi, Hinglish, or another non-Latin script (e.g.
     "रोयल परपल कुर्ता का स्टॉक बताओ"), translate/transliterate product names and terms into
     clean English / Latin script (e.g. `product_query="Royal Purple Kurta"`).
+11. Use prior conversation turns (when provided) to resolve follow-up references like "reduce M
+    by 2", "change its price to 2799", "make it draft", or a seller's reply to a disambiguation /
+    clarification prompt (e.g. replying "yes" or the exact product name/ID).
+12. Set `reply` ONLY when `action` is "chat" (otherwise null). Set `low_stock_only` to true ONLY
+    when `action` is "list_products" and the seller asks for low-stock items, and set
+    `out_of_stock_only` to true ONLY when they specifically ask for out-of-stock / zero-stock items
+    (otherwise false).
 """
 
 _TRANSCRIPTION_PROMPT = (
@@ -200,7 +222,9 @@ _RESPONSE_SCHEMA: dict[str, Any] = {
                         "set_inventory",
                         "adjust_inventory",
                         "get_inventory",
+                        "list_products",
                         "set_status",
+                        "chat",
                         "help",
                     ],
                 },
@@ -262,6 +286,9 @@ _RESPONSE_SCHEMA: dict[str, Any] = {
                 "requires_shipping": {"type": ["boolean", "null"]},
                 "shipping_profile": {"type": ["string", "null"]},
                 "clarification": {"type": ["string", "null"]},
+                "reply": {"type": ["string", "null"]},
+                "low_stock_only": {"type": "boolean"},
+                "out_of_stock_only": {"type": "boolean"},
             },
             "required": [
                 "action",
@@ -286,6 +313,9 @@ _RESPONSE_SCHEMA: dict[str, Any] = {
                 "requires_shipping",
                 "shipping_profile",
                 "clarification",
+                "reply",
+                "low_stock_only",
+                "out_of_stock_only",
             ],
         },
     },
@@ -376,8 +406,9 @@ class OpenAICommandParser:
         *,
         has_image: bool = False,
         image_data_urls: list[str] | None = None,
+        history: list[dict[str, str]] | None = None,
     ) -> SellerCommand:
-        """Parse a seller's WhatsApp message (and optional photos) into a SellerCommand."""
+        """Parse a seller's WhatsApp message (and optional photos/history) into a SellerCommand."""
         if not text or not text.strip():
             return SellerCommand(action="help")
 
@@ -400,6 +431,14 @@ class OpenAICommandParser:
         }
         url = f"{self.base_url}/chat/completions"
 
+        history_messages: list[dict[str, Any]] = []
+        if history:
+            for item in history:
+                role = item.get("role")
+                msg_content = (item.get("content") or "").strip()
+                if role in ("user", "assistant") and msg_content:
+                    history_messages.append({"role": role, "content": msg_content})
+
         async def _post_completion(content: Any) -> httpx.Response:
             req_payload = {
                 "model": self.model,
@@ -407,6 +446,7 @@ class OpenAICommandParser:
                 "response_format": _RESPONSE_SCHEMA,
                 "messages": [
                     {"role": "system", "content": _SYSTEM_PROMPT},
+                    *history_messages,
                     {"role": "user", "content": content},
                 ],
             }
