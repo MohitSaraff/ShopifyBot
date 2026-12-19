@@ -97,6 +97,7 @@ class SellerCommand(BaseModel):
     clarification: str | None = None
     reply: str | None = None
     low_stock_only: bool = False
+    out_of_stock_only: bool = False
 
     @field_validator("price", "compare_at_price", mode="before")
     @classmethod
@@ -143,8 +144,9 @@ Choose the best `action`:
   inventory_delta=10, "sold 2 Blue Shirt M offline" -> inventory_delta=-2).
 - "get_inventory": Seller is asking how much stock is left or checking a specific product
   (e.g. "stock of Purple Kurta?", "how many Blue Shirts left?").
-- "list_products": Seller wants to see their catalog or low-stock items (e.g. "show all my
-  products", "list my catalog", "which items are low on stock?" -> low_stock_only=true).
+- "list_products": Seller wants to see their catalog or check stock across items (e.g. "show all
+  my products", "list my catalog", "which items are low on stock?" -> low_stock_only=true,
+  "which items are out of stock?" -> out_of_stock_only=true).
 - "set_status": Seller wants to publish, unpublish/hide/draft, or archive a product
   (status="active"|"draft"|"archived").
 - "chat": Conversational greetings ("hi", "hello", "hey"), capability questions ("what can you
@@ -192,8 +194,9 @@ Rules:
     by 2", "change its price to 2799", "make it draft", or a seller's reply to a disambiguation /
     clarification prompt (e.g. replying "yes" or the exact product name/ID).
 12. Set `reply` ONLY when `action` is "chat" (otherwise null). Set `low_stock_only` to true ONLY
-    when `action` is "list_products" and the seller specifically asks for low-stock or out-of-stock
-    items (otherwise false).
+    when `action` is "list_products" and the seller asks for low-stock items, and set
+    `out_of_stock_only` to true ONLY when they specifically ask for out-of-stock / zero-stock items
+    (otherwise false).
 """
 
 _TRANSCRIPTION_PROMPT = (
@@ -285,6 +288,7 @@ _RESPONSE_SCHEMA: dict[str, Any] = {
                 "clarification": {"type": ["string", "null"]},
                 "reply": {"type": ["string", "null"]},
                 "low_stock_only": {"type": "boolean"},
+                "out_of_stock_only": {"type": "boolean"},
             },
             "required": [
                 "action",
@@ -311,6 +315,7 @@ _RESPONSE_SCHEMA: dict[str, Any] = {
                 "clarification",
                 "reply",
                 "low_stock_only",
+                "out_of_stock_only",
             ],
         },
     },

@@ -1367,7 +1367,8 @@ async def _handle_list_products(
     *,
     low_stock_threshold: int = 5,
 ) -> None:
-    products = await shopify.search_products("", limit=25)
+    page_limit = 50
+    products = await shopify.search_products("", limit=page_limit)
     if not products:
         await _safe_reply(
             whatsapp,
@@ -1377,28 +1378,61 @@ async def _handle_list_products(
         )
         return
 
-    if command.low_stock_only:
-        low_lines: list[str] = []
+    maybe_more = len(products) >= page_limit
+    max_body_chars = 3900
+
+    def _fit_lines(header: str, entries: list[str], *, footer: str | None = None) -> str:
+        budget = max_body_chars - (len(footer) + 1 if footer else 0)
+        out = [header]
+        used = len(header)
+        for idx, entry in enumerate(entries):
+            if used + len(entry) + 1 > budget:
+                remaining = len(entries) - idx
+                out.append(f"...and {remaining} more (see Shopify Admin).")
+                break
+            out.append(entry)
+            used += len(entry) + 1
+        if footer:
+            out.append(footer)
+        return "\n".join(out)
+
+    if command.out_of_stock_only or command.low_stock_only:
+        cutoff = 0 if command.out_of_stock_only else low_stock_threshold
+        matched_lines: list[str] = []
         for p in products:
             for v in p.raw.get("variants") or []:
                 qty = v.get("inventory_quantity")
-                if qty is not None and int(qty) <= low_stock_threshold:
+                if qty is not None and int(qty) <= cutoff:
                     v_title = v.get("title") or "Default"
                     label = p.title if v_title == "Default Title" else f"{p.title} ({v_title})"
-                    low_lines.append(f"• {label}: {qty} left")
-        if not low_lines:
-            await _safe_reply(
-                whatsapp,
-                sender,
-                f"All checked products are well stocked (above {low_stock_threshold} units).",
-            )
+                    matched_lines.append(f"• {label}: {qty} left")
+        scope_note = (
+            f"Checked the first {len(products)} products (see Shopify Admin for full catalog)."
+            if maybe_more
+            else None
+        )
+        if not matched_lines:
+            if command.out_of_stock_only:
+                msg = f"No out-of-stock items found across the {len(products)} checked products."
+            else:
+                msg = (
+                    f"All {len(products)} checked products are well stocked "
+                    f"(above {low_stock_threshold} units)."
+                )
+            if scope_note:
+                msg = f"{msg}\n{scope_note}"
+            await _safe_reply(whatsapp, sender, msg)
             return
-        header = f"Low-stock items (<= {low_stock_threshold} left):"
-        await _safe_reply(whatsapp, sender, "\n".join([header, *low_lines[:30]]))
+        header = (
+            "Out-of-stock items (0 left):"
+            if command.out_of_stock_only
+            else f"Low-stock items (<= {low_stock_threshold} left):"
+        )
+        await _safe_reply(whatsapp, sender, _fit_lines(header, matched_lines, footer=scope_note))
         return
 
-    lines = [f"Your Shopify products ({len(products)} shown):"]
-    for p in products[:20]:
+    entries: list[str] = []
+    for p in products:
         variants = p.raw.get("variants") or []
         status = p.raw.get("status") or "active"
         prices = [str(v.get("price")) for v in variants if v.get("price") is not None]
@@ -1416,8 +1450,17 @@ async def _handle_list_products(
                 parts.append(f"+{len(variants) - 5} more")
             stock_str = ", ".join(parts)
         details = " | ".join(part for part in (price_str, stock_str, status) if part)
-        lines.append(f"• {p.title} (ID: {p.id}) — {details}")
-    await _safe_reply(whatsapp, sender, "\n".join(lines))
+        entries.append(f"• {p.title} (ID: {p.id}) — {details}")
+    footer = (
+        f"Showing first {len(products)} products (see Shopify Admin for full catalog)."
+        if maybe_more
+        else None
+    )
+    await _safe_reply(
+        whatsapp,
+        sender,
+        _fit_lines(f"Your Shopify products ({len(products)}):", entries, footer=footer),
+    )
 
 
 async def _handle_set_status(

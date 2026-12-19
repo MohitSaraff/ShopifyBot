@@ -1156,3 +1156,58 @@ def test_conversation_history_buffer_store_isolation_and_clear() -> None:
     buf.clear_sender("1555")
     assert buf.get("1555", "store-a.myshopify.com") == []
     assert buf.get("1555", "store-b.myshopify.com") == []
+
+
+@pytest.mark.asyncio
+async def test_list_products_out_of_stock_only_and_whatsapp_length_cap() -> None:
+    from shopify_bot.app import _handle_list_products
+    from shopify_bot.llm_parser import SellerCommand
+    from shopify_bot.shopify import ShopifyProduct
+
+    sent: list[str] = []
+
+    class FakeWA:
+        async def send_text_message(self, *, to: str, body: str) -> None:
+            sent.append(body)
+
+    long_products = [
+        ShopifyProduct(
+            id=i,
+            title=f"Ultra Long Designer Embroidered Kurta Set Edition {i} " + ("X" * 90),
+            handle=f"item-{i}",
+            admin_url=f"https://demo.myshopify.com/admin/products/{i}",
+            storefront_url=f"https://demo.myshopify.com/products/item-{i}",
+            raw={
+                "status": "active",
+                "variants": [
+                    {"title": "S", "price": "2999.00", "inventory_quantity": 0 if i == 1 else 3}
+                ],
+            },
+        )
+        for i in range(1, 51)
+    ]
+
+    class FakeShopify:
+        async def search_products(self, query: str, *, limit: int = 5) -> list[ShopifyProduct]:
+            return long_products[:limit]
+
+    # 1. Full catalog reply stays within WhatsApp's 4,096-char limit and notes truncation.
+    await _handle_list_products(
+        FakeWA(),  # type: ignore[arg-type]
+        FakeShopify(),  # type: ignore[arg-type]
+        "1555",
+        SellerCommand(action="list_products"),
+    )
+    assert len(sent[-1]) <= 4096
+    assert "see Shopify Admin" in sent[-1]
+
+    # 2. out_of_stock_only excludes low-stock (>0) variants and includes only 0-stock items.
+    await _handle_list_products(
+        FakeWA(),  # type: ignore[arg-type]
+        FakeShopify(),  # type: ignore[arg-type]
+        "1555",
+        SellerCommand(action="list_products", out_of_stock_only=True),
+    )
+    assert "Edition 1 " in sent[-1]
+    assert "Edition 2 " not in sent[-1]
+    assert "Out-of-stock items" in sent[-1]
