@@ -688,3 +688,74 @@ async def test_resolve_inventory_location_targets_stocked_warehouse_and_rejects_
     )
     with pytest.raises(ShopifyError, match="2 locations"):
         await client.resolve_inventory_location_id(502)
+
+
+@respx.mock
+def test_text_only_update_does_not_steal_buffered_photos() -> None:
+    respx.post("https://api.openai.com/v1/chat/completions").mock(
+        return_value=_openai_json_response(
+            {
+                "action": "update",
+                "product_id": 9001,
+                "price": "1999.00",
+            }
+        )
+    )
+    respx.get("https://demo-store.myshopify.com/admin/api/2024-10/products/9001.json").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "product": {
+                    "id": 9001,
+                    "title": "Blue Linen Shirt",
+                    "handle": "blue-linen-shirt",
+                    "variants": [{"id": 21, "title": "Default", "price": "2499.00"}],
+                }
+            },
+        )
+    )
+    update_route = respx.put(
+        "https://demo-store.myshopify.com/admin/api/2024-10/products/9001.json"
+    ).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "product": {
+                    "id": 9001,
+                    "title": "Blue Linen Shirt",
+                    "handle": "blue-linen-shirt",
+                    "variants": [{"id": 21, "title": "Default", "price": "1999.00"}],
+                }
+            },
+        )
+    )
+    respx.post("https://graph.facebook.com/v21.0/100200300/messages").mock(
+        return_value=httpx.Response(200, json={"messages": [{"id": "wamid.r"}]})
+    )
+
+    app = create_app(settings=_make_llm_settings())
+    client = TestClient(app)
+
+    # Queue a captionless photo for an upcoming new product
+    _post_signed(
+        client,
+        _msg_payload(
+            {"from": "15551234567", "id": "w-buf-1", "type": "image", "image": {"id": "m-buf"}}
+        ),
+    )
+    # Send an unrelated text-only price edit
+    _post_signed(
+        client,
+        _msg_payload(
+            {
+                "from": "15551234567",
+                "id": "w-edit-1",
+                "type": "text",
+                "text": {"body": "Update product 9001 price to 1999"},
+            }
+        ),
+    )
+
+    assert update_route.call_count == 1
+    sent_product = json.loads(update_route.calls.last.request.content)["product"]
+    assert "images" not in sent_product

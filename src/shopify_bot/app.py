@@ -381,13 +381,16 @@ async def _process_whatsapp_message_inner(
         await _safe_reply(whatsapp, sender, usage_text)
         return
 
-    # Collect media IDs only for create/update actions
+    # Collect buffered photos only for new product creation; updates only use an image
+    # explicitly attached to the update message itself so text edits never steal queued photos.
     media_ids: list[str] = []
-    if command.action in ("create", "update"):
+    if command.action == "create":
         if image_buffer is not None:
             media_ids.extend(image_buffer.pop_all(sender))
         if current_media_id:
             media_ids.append(str(current_media_id))
+    elif command.action == "update" and current_media_id:
+        media_ids.append(str(current_media_id))
 
     if command.action == "create" and not media_ids:
         await _safe_reply(
